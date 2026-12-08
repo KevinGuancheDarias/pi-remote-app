@@ -36,6 +36,13 @@ if ever needed, is just `pi --mode rpc` with the same extension loaded inside.
 - **Out of scope (for now):** agent mesh (Pi↔Pi messaging), daemon fleet/cron
   supervision, app-store distribution. If a task smells like mesh/supervisor work,
   stop and ask.
+- **No peers feature — decided, not deferred.** The relay's "peers" concept from
+  remote-pi (multi-Pi agent mesh, cross-PC forwarding, peer rosters, `list_peers` /
+  `agent_send`, UDS broker, leader election) is explicitly NOT part of this project
+  and must not be designed in, stubbed in, or left hook-points for. A relay room is
+  exactly one bridge session + its clients. Don't add peer-to-peer routing, sibling
+  discovery, or anything resembling the mesh — "just in case" was considered and
+  rejected by the owner.
 - **E2E-encryption-friendly from day 1:** routing frames carry an opaque `ct` payload
   so sealing it later is a drop-in. v1 may ship plaintext-over-wss but must not add
   relay-side parsing that would break that.
