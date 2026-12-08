@@ -1,5 +1,10 @@
 # Native Android apps in Rust — what people actually use (survey, Nov/Dec 2026)
 
+> **Update (post-survey):** the owner dropped QR pairing — clients now log in with
+> username/password + platform device-id binding (ANDROID_ID). That voids the
+> barcode-scanner-plugin advantage in the Tauri ranking below; notifications and
+> background-WS support remain the deciding factors.
+
 Verified against the GitHub API (release dates + stars pulled Dec 2026), official docs, and 2025–2026 practitioner write-ups. Context: pi-remote-app — chat UI with streaming markdown, collapsible tool panels, image attach, QR pairing, persistent background WebSocket, notifications.
 
 ## Ecosystem snapshot (checked via GitHub API)

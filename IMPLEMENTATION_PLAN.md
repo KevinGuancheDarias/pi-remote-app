@@ -45,8 +45,10 @@ hosting, app-store distribution, E2EE across multiple devices/owners (single own
   remote-pi investigation — that is the whole trick).
 - **Relay** = single-purpose WS router: accepts two classes of client (bridge, phone),
   authenticates each once, routes framed messages between them by room. No business logic.
-- **CLI (`pir`)** = Rust binary: `pir setup` (config + QR pairing), `pir relay` (run/install
-  the relay as a service), `pir tunnel`. All operational tooling lives here, not in the bridge.
+- **CLI (`pir`)** = Rust binary: `pir setup` (config + account/user creation with
+  Argon2id password hash), `pir relay` (run/install the relay as a service), `pir tunnel`,
+  `pir devices` (list/revoke device tokens). All operational tooling lives here, not in
+  the bridge.
 - **Web client** = **Leptos** (Rust→WASM, decided). Installable PWA; shares the
   `protocol` crate's serde frame types with the relay/CLI where shapes match.
 - **Android app** = pending framework research (see §5 open questions).
@@ -56,9 +58,18 @@ hosting, app-store distribution, E2EE across multiple devices/owners (single own
 Transport: JSON lines over WebSocket. Frames:
 
 - Bridge auth: `hello{pubkey, room}` → `challenge{nonce}` → `auth{sig}` (Ed25519
-  challenge-response — proven design, keep it).
-- Client auth: bearer token from QR pairing (phone is the authenticator, WhatsApp-Web
-  style); optional Ed25519 device key in v2.
+  challenge-response — proven design, keep it; machine identity, not user-facing).
+- Client auth: **username + password login, then device binding** (owner decision —
+  no QR pairing anywhere).
+  1. `login{user, password}` → relay verifies against an Argon2id hash → returns a
+     long-lived bearer token bound to the reported `device_id`.
+  2. `device_id` comes from the platform (Android: `Settings.Secure.ANDROID_ID`,
+     which since Android 8 is scoped per app-signing-key + user + device — stable and
+     unguessable enough for a self-hosted single-user relay; never treat it as a secret).
+  3. New device_id on first login = auto-enrolled (single-owner system); optional
+     `pir devices` CLI to list/revoke tokens later.
+  Password travels only over TLS to our own relay; token storage on the client is the
+  platform keystore.
 - Routing envelope: `{room, to, id, ct}` where v1 `ct` = JSON (plaintext over wss,
   documented honestly); v2 `ct` = sealed box (X25519 + ChaCha20-Poly1305), relay never
   parses it.
@@ -73,8 +84,9 @@ Transport: JSON lines over WebSocket. Frames:
 
 ### Pi bridge responsibilities (from the investigation)
 
-- Pairing: `/pir setup` shows QR (`pir://pair?t=<token>&epk=<pubkey>&rm=<room>`),
-  single-use token with TTL; store paired devices; auto-reconnect known devices.
+- No pairing UI at all: the bridge authenticates to the relay with its Ed25519 key
+  (challenge-response) and clients authenticate separately with user/password → device
+  token. The bridge just accepts any token-bearing client in its room.
 - Inbound prompt: `pi.sendUserMessage(content, {deliverAs: "steer"})`; queue-and-drain
   for messages arriving mid-busy-turn; images as multimodal content array.
 - Outbound: subscribe `message_update` (text deltas), `tool_execution_start/end`,
@@ -106,9 +118,9 @@ Transport: JSON lines over WebSocket. Frames:
 - Integration test: fake bridge + fake client talk through it.
 - **Exit criterion:** two processes on separate machines hold a conversation via the relay.
 
-### Phase 2 — Bridge MVP + CLI pairing (2–3 days)
+### Phase 2 — Bridge MVP + CLI setup (2–3 days)
 
-- `pir` CLI (Rust): setup wizard, QR generation/display, relay start/install.
+- `pir` CLI (Rust): setup wizard, account creation (Argon2id), relay start/install.
 - TS extension in `bridge/` (own subfolder, its own package.json; pi package manifest)
   kept minimal: pairing handoff from `pir`, relay connect with auth + reconnect, prompt
   intake (steer + queue-drain), event mirroring, `session_sync` buffer.
@@ -157,12 +169,13 @@ Transport: JSON lines over WebSocket. Frames:
       (Recommendation: monorepo, `bridge/` excluded from cargo workspace)
 - [x] ~~Client language~~ — **decided: Leptos** (Rust→WASM) for the web client.
 - [ ] **Android app framework**: research done — see [`docs/android-framework-research.md`](docs/android-framework-research.md).
-      Ranking for this app: **Tauri Mobile v2** (official notification + barcode/QR plugins,
-      very active, but UI is HTML/JS — Leptos client only reusable via an off-paths WebView
-      experiment) → **Dioxus 0.7 mobile** (best pure-Rust option, Play-Store-proven app
-      exists, but notifications/camera are hand-rolled and no Leptos reuse) → Kotlin shell
-      + Rust core (most robust, but it's a Kotlin UI project). iced: no Android. Slint:
-      everything DIY. **Awaiting owner decision: pragmatism (Tauri) vs 100% Rust (Dioxus).**
+      QR pairing was later dropped (user/password login + ANDROID_ID device binding), so
+      Tauri's barcode-scanner-plugin edge is void; what remains is notifications +
+      background WS. Ranking then: **Tauri Mobile v2** (official notification plugin,
+      very active, UI is HTML/JS — Leptos client only reusable via an off-paths WebView
+      experiment) → **Dioxus 0.7 mobile** (best pure-Rust option, Play-Store-proven, but
+      notifications hand-rolled and no Leptos reuse) → Kotlin shell + Rust core.
+      iced: no Android. Slint: everything DIY. **Awaiting owner decision.**
 - [ ] Single relay for many rooms vs one relay per user (recommendation: many rooms,
       one account token — keeps the router dumb)
 - [ ] Name: `pi-remote-app` is the repo; user-facing product name TBD

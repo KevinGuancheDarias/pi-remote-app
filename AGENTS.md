@@ -14,10 +14,12 @@ phone/browser. Pi runs normally on the user's machine; this project adds:
    Rust path to the in-process extension API (MCP servers can't drive the session loop).
 2. **Relay** — a Rust WebSocket router (this repo's main artifact; crates under the
    cargo workspace, e.g. `relay/`). Auth + routing only, no business logic.
-3. **CLI** — Rust binaries in this repo for all user-facing tooling: setup/pairing
-   wizard (QR generation), relay control, tunnel, service install.
+3. **CLI** — Rust binaries in this repo for all user-facing tooling: setup/account
+   wizard, relay control, tunnel, service install, device-token management.
 4. **Client** — installable PWA/web app built with **Leptos** (Rust→WASM, decided).
-   Android app: framework choice pending research (see `IMPLEMENTATION_PLAN.md` §5).
+   Android app: framework choice pending (see `IMPLEMENTATION_PLAN.md` §5 and
+   `docs/android-framework-research.md`); login is user/password + ANDROID_ID device
+   binding, so no QR-scanner requirement.
 
 The core architectural insight (validated by reverse-engineering remote-pi v0.7.0):
 **do not reimplement an agent-session client** — the bridge drives Pi purely through the
@@ -63,7 +65,9 @@ if ever needed, is just `pi --mode rpc` with the same extension loaded inside.
   reconnect backoff `[1,2,5,10,30]s` then capped at 30s.
 - Bridge auth: Ed25519 challenge-response (`hello{pubkey,room}` → `challenge{nonce}` →
   `auth{sig}`); client auth: bearer token from QR pairing (single-use token, short TTL).
-- Pairing QR shape: `<scheme>://pair?t=<token>&epk=<pi_pubkey>&rm=<room>` (base64url params).
+- Client auth is **user/password login + platform device-id binding** (owner decision —
+  NO QR pairing anywhere in this project; ignore any QR/pairing-URI design in the
+  remote-pi report). Bridge↔relay keeps Ed25519 challenge-response (machine identity).
 - Turn correlation: client assigns each message an `id`; every streamed event carries
   `in_reply_to` = that id. No other turn identifier needed.
 - Mid-turn prompts: `sendUserMessage(content, {deliverAs:"steer"})` — the SDK requires
