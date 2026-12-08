@@ -109,8 +109,9 @@ if ever needed, is just `pi --mode rpc` with the same extension loaded inside.
   IMPLEMENTATION_PLAN.md §3 Phase 0.)
 - Commits: conventional style (`feat:`, `fix:`, `docs:`, `chore:`), scoped when useful
   (`relay:`, `bridge:`).
-- Git identity for this repo is set locally to the owner's GitHub noreply email — don't
-  change global git config.
+- Git identity: global config is `KevinGuancheDarias <kevin@kevinguanchedarias.com>`
+  (owner decision, 2026-12-08 — history was rewritten from the GitHub noreply email).
+  Don't set per-repo identity overrides.
 - Keep artifacts grouped: bridge work in `bridge/`, relay in its crate dir, docs in
   `docs/` (ADRs live there per the plan).
 
