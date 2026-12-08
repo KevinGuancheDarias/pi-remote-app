@@ -1,0 +1,130 @@
+/**
+ * Wire protocol types + frame helpers (pure, no I/O — unit-testable).
+ * Mirrors the Rust `pitether-protocol` crate exactly.
+ */
+
+/** Routing target: "bridge", "all", or {"client": id}. */
+export type To = "bridge" | "all" | { client: string };
+
+export interface WireImage {
+  data: string; // base64
+  mime: string;
+}
+
+export type Control =
+  | { kind: "hello"; pubkey: string; room: string; x25519?: string; e2ee: boolean }
+  | { kind: "challenge"; nonce: string }
+  | { kind: "auth"; sig: string }
+  | { kind: "auth_ok"; user?: string; bridge_x25519?: string }
+  | { kind: "login"; user: string; password: string; device_id: string; version: number }
+  | {
+      kind: "token";
+      token: string;
+      user: string;
+      device_id: string;
+      room: string;
+      bridge_x25519?: string;
+      version: number;
+    }
+  | { kind: "auth_token"; token: string; device_id: string; version: number }
+  | { kind: "client_key"; client: string; pubkey: string }
+  | { kind: "key_exchange_ok"; client: string }
+  | { kind: "client_connected"; client: string }
+  | { kind: "error"; code: string; message: string }
+  | { kind: "pong" };
+
+export interface Envelope {
+  to: To;
+  from?: string;
+  id: string;
+  in_reply_to?: string;
+  /** Opaque: plaintext JSON (v1) or base64 sealed box (v2). */
+  ct: unknown;
+}
+
+export interface Frame {
+  type: "control" | "msg";
+  body: Control | Envelope;
+}
+
+// ---- message vocabulary (inside ct) ----
+
+export type Action =
+  | { action: "compact" }
+  | { action: "new" }
+  | { action: "model_set"; provider: string; model_id: string }
+  | { action: "thinking_set"; level: string }
+  | { action: "list_models" };
+
+export type ClientMsg =
+  | { type: "user_message"; text: string; images?: WireImage[] }
+  | { type: "cancel" }
+  | ({ type: "action" } & Action);
+
+export interface HistoryEvent {
+  type: string;
+  in_reply_to?: string;
+  payload: unknown;
+}
+
+export interface WireModel {
+  id: string;
+  name: string;
+  provider: string;
+  reasoning?: boolean;
+  context_window?: number;
+}
+
+export type AgentMsg =
+  | { type: "agent_chunk"; delta: string }
+  | { type: "tool_request"; tool_call_id: string; tool: string; args: unknown }
+  | { type: "tool_result"; tool_call_id: string; result?: string; error?: string }
+  | { type: "agent_done"; aborted?: boolean }
+  | { type: "busy_state"; busy: boolean; queued?: number }
+  | { type: "session_history"; events: HistoryEvent[]; truncated?: boolean }
+  | { type: "action_ok"; action: string; data?: unknown }
+  | { type: "action_error"; action: string; message: string }
+  | { type: "models_list"; models: WireModel[]; current?: string }
+  | { type: "error"; code: string; message: string }
+  | { type: "key_exchange_ok" };
+
+// ---- frame helpers ----
+
+export function encodeControl(control: Control): string {
+  return JSON.stringify({ type: "control", body: control });
+}
+
+export function encodeMsg(env: Envelope): string {
+  return JSON.stringify({ type: "msg", body: env });
+}
+
+export function decodeFrame(text: string): Frame {
+  const frame = JSON.parse(text) as Frame;
+  if (frame.type !== "control" && frame.type !== "msg") {
+    throw new Error(`unknown frame type: ${String(frame.type)}`);
+  }
+  return frame;
+}
+
+export function asControl(frame: Frame): Control {
+  if (frame.type !== "control") throw new Error("frame is not a control frame");
+  return frame.body as Control;
+}
+
+export function asEnvelope(frame: Frame): Envelope {
+  if (frame.type !== "msg") throw new Error("frame is not a msg frame");
+  return frame.body as Envelope;
+}
+
+let counter = 0;
+/** Fresh envelope id (UUIDv4 via WebCrypto-free fallback is fine here). */
+export function newId(): string {
+  counter += 1;
+  const rand = Math.random().toString(36).slice(2, 10);
+  return `${Date.now().toString(36)}-${counter}-${rand}`;
+}
+
+/** Is this ct a sealed v2 box (base64 string) rather than plaintext JSON? */
+export function isSealedCt(ct: unknown): boolean {
+  return typeof ct === "string";
+}

@@ -1,0 +1,56 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+
+import { HistoryBuffer, isInternalMessage, filterContext, MAX_HISTORY_EVENTS } from "../src/history.ts";
+
+test("records assistant and user messages", () => {
+  const h = new HistoryBuffer();
+  h.recordMessage({ role: "user", text: "hi", timestamp: 1 });
+  h.recordMessage({ role: "assistant", text: "hello", in_reply_to: "m1", timestamp: 2 });
+  assert.equal(h.length, 2);
+  const replay = h.replay();
+  assert.equal(replay.type, "session_history");
+  if (replay.type !== "session_history") throw new Error("unreachable");
+  assert.equal(replay.events.length, 2);
+  assert.equal(replay.events[0].type, "user_message");
+  assert.equal(replay.events[1].in_reply_to, "m1");
+  assert.equal(replay.truncated, false);
+});
+
+test("truncates at MAX_HISTORY_EVENTS and flags it", () => {
+  const h = new HistoryBuffer();
+  for (let i = 0; i < MAX_HISTORY_EVENTS + 10; i++) {
+    h.recordMessage({ role: "assistant", text: `msg ${i}`, timestamp: i });
+  }
+  assert.equal(h.length, MAX_HISTORY_EVENTS);
+  assert.equal(h.wasTruncated, true);
+  const replay = h.replay();
+  if (replay.type !== "session_history") throw new Error("unreachable");
+  assert.equal(replay.truncated, true);
+  // oldest events dropped
+  assert.notEqual((replay.events[0].payload as { delta?: string }).delta, "msg 0");
+});
+
+test("clear wipes the buffer", () => {
+  const h = new HistoryBuffer();
+  h.recordMessage({ role: "user", text: "x", timestamp: 1 });
+  h.clear();
+  assert.equal(h.length, 0);
+  assert.equal(h.wasTruncated, false);
+});
+
+test("internal message filter", () => {
+  assert.ok(isInternalMessage("pitether:preview"));
+  assert.ok(isInternalMessage("pitether:mesh"));
+  assert.ok(!isInternalMessage("other:thing"));
+  assert.ok(!isInternalMessage(undefined));
+
+  const messages = [
+    { role: "user", content: "a" },
+    { role: "custom", customType: "pitether:preview", content: "secret" },
+    { role: "assistant", content: "b" },
+  ];
+  const filtered = filterContext(messages);
+  assert.equal(filtered.length, 2);
+  assert.ok(filtered.every((m) => m.customType !== "pitether:preview"));
+});

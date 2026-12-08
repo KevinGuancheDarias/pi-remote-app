@@ -47,8 +47,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: bridge unit tests
+      - name: bridge tests + typecheck
         run: |
           cd bridge
           npm ci || npm install
           npm test
+          npm run typecheck

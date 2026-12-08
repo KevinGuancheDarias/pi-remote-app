@@ -109,6 +109,9 @@ pub enum AgentMsg {
     },
     /// Error notification.
     Error { code: String, message: String },
+    /// Bridge → client: sealed-box session established (sent plaintext,
+    /// once, right after the key exchange; marks the connection sealed).
+    KeyExchangeOk,
 }
 
 /// A model entry for the picker.
