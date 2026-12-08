@@ -169,14 +169,17 @@ Transport: JSON lines over WebSocket. Frames:
 - [ ] Repo layout: bridge (TS) inside this repo (polyglot) or separate repo?
       (Recommendation: monorepo, `bridge/` excluded from cargo workspace)
 - [x] ~~Client language~~ — **decided: Leptos** (Rust→WASM) for the web client.
-- [ ] **Android app framework**: research done — see [`docs/android-framework-research.md`](docs/android-framework-research.md).
-      QR pairing was later dropped (user/password login + ANDROID_ID device binding), so
-      Tauri's barcode-scanner-plugin edge is void; what remains is notifications +
-      background WS. Ranking then: **Tauri Mobile v2** (official notification plugin,
-      very active, UI is HTML/JS — Leptos client only reusable via an off-paths WebView
-      experiment) → **Dioxus 0.7 mobile** (best pure-Rust option, Play-Store-proven, but
-      notifications hand-rolled and no Leptos reuse) → Kotlin shell + Rust core.
-      iced: no Android. Slint: everything DIY. **Awaiting owner decision.**
+- [ ] **Android app framework**: research done — see [`docs/android-framework-research.md`](docs/android-framework-research.md)
+      and [`docs/dioxus-rendering-research.md`](docs/dioxus-rendering-research.md).
+      Key finding: **Dioxus mobile on Android is a WebView renderer** (Rust VDOM diffed in
+      Rust → DOM mutations via local WS into Android System WebView/wry) — the *same*
+      substrate as Tauri Mobile, which instead uses hand-written HTML/JS. So the real
+      choice is: **Dioxus** (UI 100% Rust, never touch HTML/Kotlin; notifications/camera
+      hand-rolled) vs **Tauri** (HTML/JS UI; official notification plugin). The Flutter-style
+      pure-Rust renderer (`dioxus-native`, blitz+vello) exists in 0.7 but is experimental
+      and doesn't build for Android yet (#5712). QR pairing was dropped (user/password +
+      ANDROID_ID), voiding Tauri's barcode-scanner edge. **Leaning Dioxus per owner's
+      no-HTML preference — awaiting formal decision.**
 - [ ] Single relay for many rooms vs one relay per user (recommendation: many rooms,
       one account token — keeps the router dumb)
 - [ ] Name: `pi-remote-app` is the repo; user-facing product name TBD
