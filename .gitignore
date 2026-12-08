@@ -21,3 +21,4 @@ test-lab/.artifacts/
 .idea/
 *.swp
 .DS_Store
+.pi/
