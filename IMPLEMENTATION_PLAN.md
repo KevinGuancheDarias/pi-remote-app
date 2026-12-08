@@ -33,7 +33,7 @@ hosting, app-store distribution, E2EE across multiple devices/owners (single own
  2nd device   ──wss──┘         auth + route only,                sendUserMessage / event mirroring
                                zero message parsing (v2: E2EE)
                     ▲
-        pir CLI (Rust) ── pairing QR, relay control, tunnel, service install
+        pir CLI (Rust) ── account setup, relay control, tunnel, service install
 ```
 
 **Language policy: Rust for everything possible.** Relay, CLI, and shared protocol
@@ -139,8 +139,9 @@ Transport: JSON lines over WebSocket. Frames:
 
 ### Phase 4 — Hardening & approvals (2–3 days)
 
-- E2EE: per-session X25519 agreement at pairing (phone holds bridge pubkey from QR),
-  ChaCha20-Poly1305 sealed `ct`; relay stays a dumb router; document trust model.
+- E2EE: per-session X25519 agreement brokered by the relay after login (bridge pubkey
+  delivered to authenticated clients), ChaCha20-Poly1305 sealed `ct`; relay stays a dumb
+  router for payloads; document trust model (relay vouches for key exchange).
 - Tool approval from phone (`tool_call` gate + `ui_request/ui_response`), deny-by-default
   on timeout.
 - Notifications on turn completion (web push); rate limits + max frame sizes on relay;

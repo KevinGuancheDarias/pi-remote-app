@@ -64,7 +64,8 @@ if ever needed, is just `pi --mode rpc` with the same extension loaded inside.
 - Transport: JSON lines over WebSocket; relay pings ~25s; client watchdog ~70s idle;
   reconnect backoff `[1,2,5,10,30]s` then capped at 30s.
 - Bridge auth: Ed25519 challenge-response (`hello{pubkey,room}` → `challenge{nonce}` →
-  `auth{sig}`); client auth: bearer token from QR pairing (single-use token, short TTL).
+  `auth{sig}`); client auth: user/password login → bearer token bound to the platform
+  device id (Android: ANDROID_ID). No QR pairing — decided by owner.
 - Client auth is **user/password login + platform device-id binding** (owner decision —
   NO QR pairing anywhere in this project; ignore any QR/pairing-URI design in the
   remote-pi report). Bridge↔relay keeps Ed25519 challenge-response (machine identity).

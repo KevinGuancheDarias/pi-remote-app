@@ -30,7 +30,7 @@ sees plaintext) and no phone-side tool approval. We take the proven design ideas
 
 - **remote-pi** (`pi-extension` is MIT): source of the core architectural insight — drive Pi
   from *inside* an extension rather than reimplementing a session client. Protocol ideas
-  (challenge-response auth, QR pairing, steer-delivery, session history sync) are adapted,
+  (challenge-response auth, steer-delivery, session history sync) are adapted,
   not copied, except where MIT-licensed extension code is directly reused (then attributed).
 - **PiRC**, **Pi-Remote**, **pi-telegram**: active alternatives studied during design;
   consulted for feature scope. No code reused.
