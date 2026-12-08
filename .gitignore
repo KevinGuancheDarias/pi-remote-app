@@ -25,3 +25,5 @@ test-lab/e2e/blob-report/
 *.swp
 .DS_Store
 .pi/
+*.pem
+*.key
