@@ -8,7 +8,8 @@ import { ed25519PublicFromPrivate, ed25519PrivateFromSecret, signNonce, x25519Pu
 import type { BridgeConfig } from "./config.ts";
 
 export const BACKOFF_MS = [1000, 2000, 5000, 10000, 30000];
-export const IDLE_WATCHDOG_MS = 70_000;
+/** Watchdog cadence: check socket liveness and send an app-level keepalive. */
+export const WATCHDOG_MS = 20_000;
 
 export type ConnStatus = "disconnected" | "connecting" | "handshaking" | "connected";
 
@@ -25,7 +26,6 @@ export class RelayConnection {
   private ws: WebSocket | null = null;
   private attempt = 0;
   private stopped = true;
-  private lastInbound = 0;
   private watchdog: ReturnType<typeof setInterval> | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private authed = false;
@@ -88,7 +88,6 @@ export class RelayConnection {
 
     ws.onopen = () => {
       this.handlers.onStatus("handshaking");
-      this.lastInbound = Date.now();
       const pubkey = ed25519PublicFromPrivate(
         ed25519PrivateFromSecret(this.config.ed25519SecretB64),
       );
@@ -103,7 +102,6 @@ export class RelayConnection {
     };
 
     ws.onmessage = (ev: MessageEvent) => {
-      this.lastInbound = Date.now();
       const text = typeof ev.data === "string" ? ev.data : Buffer.from(ev.data as ArrayBuffer).toString("utf8");
       let frame;
       try {
@@ -166,12 +164,24 @@ export class RelayConnection {
 
   private startWatchdog(): void {
     this.stopWatchdog();
+    // The relay's keepalive is a protocol-level Ping, which the WHATWG
+    // WebSocket API answers automatically but never exposes to JS — so an
+    // inbound-idle timer would fire on a perfectly healthy connection.
+    // Instead: every WATCHDOG_MS, verify the socket is still OPEN and push
+    // an application-level `pong` (the relay explicitly accepts it from
+    // bridges). A failed send or a non-OPEN socket means reconnect.
     this.watchdog = setInterval(() => {
-      if (Date.now() - this.lastInbound > IDLE_WATCHDOG_MS) {
-        this.handlers.log("warn", "relay idle; reconnecting");
+      if (this.stopped) return;
+      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+        this.handlers.log("warn", "relay connection lost; reconnecting");
+        this.ws?.close();
+        return;
+      }
+      if (!this.sendControl({ kind: "pong" })) {
+        this.handlers.log("warn", "relay keepalive failed; reconnecting");
         this.ws?.close();
       }
-    }, 15_000);
+    }, WATCHDOG_MS);
   }
 
   private stopWatchdog(): void {

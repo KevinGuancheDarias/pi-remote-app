@@ -9,6 +9,12 @@
  *           tool_execution_start/end → tool_request/tool_result,
  *           agent_settled → agent_done + idle state.
  * E2EE:     per-client X25519 sealed boxes (v2) once key exchange completes.
+ *
+ * NOTE: all connection/session state lives at MODULE scope, not inside the
+ * factory. Pi may re-invoke the extension factory on session replacement
+ * (e.g. the `new` action); a factory-local connection would then be
+ * orphaned — still registered at the relay — while the new instance fights
+ * it for the single bridge slot ("room_already_open" forever).
  */
 import type {
   ContextEvent,
@@ -24,6 +30,7 @@ import { validateImages } from "./images.ts";
 import { openJson, sealJson, sharedSecret } from "./crypto.ts";
 import {
   asEnvelope,
+  decodeFrame,
   encodeMsg,
   newId,
   type AgentMsg,
@@ -40,240 +47,248 @@ interface ClientSession {
 
 const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
-export default function (pi: ExtensionAPI) {
-  let config: BridgeConfig | null = null;
-  let conn: RelayConnection | null = null;
-  let ctxRef: ExtensionContext | null = null;
-  const queue = new MessageQueue<{ env: Envelope; msg: Extract<ClientMsg, { type: "user_message" }> }>();
-  const history = new HistoryBuffer();
-  /** client id -> sealed session state */
-  const clients = new Map<string, ClientSession>();
-  /** Current turn correlation id (seeded from the user_message envelope). */
-  let currentTurnId: string | undefined;
-  let started = false;
+// ---- module-scoped state (survives factory re-invocation) ----
 
-  const log = (level: "info" | "warn" | "error", msg: string): void => {
-    const prefix = "[pitether]";
-    if (level === "error") console.error(prefix, msg);
-    else if (level === "warn") console.warn(prefix, msg);
-    else console.log(prefix, msg);
-  };
+let config: BridgeConfig | null = null;
+let conn: RelayConnection | null = null;
+let ctxRef: ExtensionContext | null = null;
+const queue = new MessageQueue<{
+  env: Envelope;
+  msg: Extract<ClientMsg, { type: "user_message" }>;
+}>();
+const history = new HistoryBuffer();
+/** client id -> sealed session state (connection-scoped, not session-scoped) */
+const clients = new Map<string, ClientSession>();
+/** Current turn correlation id (seeded from the user_message envelope). */
+let currentTurnId: string | undefined;
+let started = false;
 
-  // ---- outbound helpers ----
+const log = (level: "info" | "warn" | "error", msg: string): void => {
+  const prefix = "[pitether]";
+  if (level === "error") console.error(prefix, msg);
+  else if (level === "warn") console.warn(prefix, msg);
+  else console.log(prefix, msg);
+};
 
-  const sendEnvelope = (to: To, ct: unknown, inReplyTo?: string): void => {
-    conn?.send(
-      encodeMsg({
-        to,
-        id: newId(),
-        in_reply_to: inReplyTo,
-        ct,
-      }),
-    );
-  };
+// ---- outbound helpers ----
 
-  const sendToClient = (clientId: string, msg: AgentMsg, inReplyTo?: string): void => {
-    const session = clients.get(clientId);
-    if (session?.sealed && session.shared) {
-      sendEnvelope({ client: clientId }, sealJson(session.shared, msg), inReplyTo);
-    } else {
-      sendEnvelope({ client: clientId }, msg, inReplyTo);
-    }
-  };
+const sendEnvelope = (to: To, ct: unknown, inReplyTo?: string): void => {
+  conn?.send(
+    encodeMsg({
+      to,
+      id: newId(),
+      in_reply_to: inReplyTo,
+      ct,
+    }),
+  );
+};
 
-  const broadcast = (msg: AgentMsg, inReplyTo?: string): void => {
-    for (const clientId of clients.keys()) {
-      sendToClient(clientId, msg, inReplyTo);
-    }
-  };
+const sendToClient = (clientId: string, msg: AgentMsg, inReplyTo?: string): void => {
+  const session = clients.get(clientId);
+  if (session?.sealed && session.shared) {
+    sendEnvelope({ client: clientId }, sealJson(session.shared, msg), inReplyTo);
+  } else {
+    sendEnvelope({ client: clientId }, msg, inReplyTo);
+  }
+};
 
-  const setStatus = (text: string): void => {
-    try {
-      ctxRef?.ui.setStatus("pitether", text);
-    } catch {
-      /* rpc/print mode: ignore */
-    }
-  };
+const broadcast = (msg: AgentMsg, inReplyTo?: string): void => {
+  for (const clientId of clients.keys()) {
+    sendToClient(clientId, msg, inReplyTo);
+  }
+};
 
-  // ---- inbound dispatch ----
+const setStatus = (text: string): void => {
+  try {
+    ctxRef?.ui.setStatus("pitether", text);
+  } catch {
+    /* rpc/print mode: ignore */
+  }
+};
 
-  const deliverUserMessage = (
-    env: Envelope,
-    msg: Extract<ClientMsg, { type: "user_message" }>,
-  ): void => {
-    currentTurnId = env.id;
-    const validated = msg.images ? validateImages(msg.images) : { ok: true as const, images: [] };
-    if (!validated.ok) {
-      sendToClient(String((env.from ?? "")), {
-        type: "error",
-        code: "bad_image",
-        message: validated.error,
-      });
-      return;
-    }
-    const content: unknown =
-      validated.images.length > 0
-        ? [
-            ...validated.images.map((img) => ({ type: "image", data: img.data, mimeType: img.mime })),
-            { type: "text", text: msg.text },
-          ]
-        : msg.text;
-    try {
-      pi.sendUserMessage(content as never);
-    } catch (err) {
-      sendToClient(String(env.from ?? ""), {
-        type: "error",
-        code: "send_failed",
-        message: String(err),
-      });
-    }
-  };
+// ---- inbound dispatch ----
 
-  const handleClientMsg = (env: Envelope): void => {
-    let msg: ClientMsg;
-    try {
-      const session = env.from ? clients.get(env.from) : undefined;
-      const ct =
-        session?.sealed && session.shared && typeof env.ct === "string"
-          ? (openJson(session.shared, env.ct) as ClientMsg)
-          : (env.ct as ClientMsg);
-      msg = ct;
-    } catch (err) {
-      log("warn", `failed to decode client message: ${String(err)}`);
-      return;
-    }
+const buildContent = (msg: Extract<ClientMsg, { type: "user_message" }>): unknown => {
+  const validated = msg.images ? validateImages(msg.images) : { ok: true as const, images: [] };
+  if (!validated.ok || validated.images.length === 0) return msg.text;
+  return [
+    ...validated.images.map((img) => ({ type: "image", data: img.data, mimeType: img.mime })),
+    { type: "text", text: msg.text },
+  ];
+};
 
-    switch (msg.type) {
-      case "user_message": {
-        queue.push({ env, msg }, (item, delivery) => {
-          if (delivery === "steer") {
-            try {
-              pi.sendUserMessage(buildContent(item.msg) as never, { deliverAs: "steer" });
-              return true; // joined the running turn
-            } catch (err) {
-              log("warn", `steer failed: ${String(err)}`);
-              return false;
-            }
+const deliverUserMessage = (
+  env: Envelope,
+  msg: Extract<ClientMsg, { type: "user_message" }>,
+): void => {
+  currentTurnId = env.id;
+  const validated = msg.images ? validateImages(msg.images) : { ok: true as const, images: [] };
+  if (!validated.ok) {
+    sendToClient(String((env.from ?? "")), {
+      type: "error",
+      code: "bad_image",
+      message: validated.error,
+    });
+    return;
+  }
+  const content: unknown = buildContent(msg);
+  try {
+    pi_sendUserMessage(content);
+  } catch (err) {
+    sendToClient(String(env.from ?? ""), {
+      type: "error",
+      code: "send_failed",
+      message: String(err),
+    });
+  }
+};
+
+/** Indirection so module-scope code can reach the live ExtensionAPI. */
+let piRef: ExtensionAPI | null = null;
+function pi_sendUserMessage(content: unknown): void {
+  if (!piRef) throw new Error("extension not attached");
+  piRef.sendUserMessage(content as never);
+}
+
+const handleClientMsg = (env: Envelope): void => {
+  let msg: ClientMsg;
+  try {
+    const session = env.from ? clients.get(env.from) : undefined;
+    const ct =
+      session?.sealed && session.shared && typeof env.ct === "string"
+        ? (openJson(session.shared, env.ct) as ClientMsg)
+        : (env.ct as ClientMsg);
+    msg = ct;
+  } catch (err) {
+    log("warn", `failed to decode client message: ${String(err)}`);
+    return;
+  }
+
+  switch (msg.type) {
+    case "user_message": {
+      queue.push({ env, msg }, (item, delivery) => {
+        if (delivery === "steer") {
+          try {
+            piRef?.sendUserMessage(buildContent(item.msg) as never, { deliverAs: "steer" });
+            return true; // joined the running turn
+          } catch (err) {
+            log("warn", `steer failed: ${String(err)}`);
+            return false;
           }
-          deliverUserMessage(item.env, item.msg);
-          // If a run started, the rest of the queue waits for agent_settled.
-          return ctxRef ? !ctxRef.isIdle() : false;
-        });
-        broadcastBusy();
-        return;
-      }
-      case "cancel": {
-        try {
-          ctxRef?.abort();
-        } catch (err) {
-          log("warn", `cancel failed: ${String(err)}`);
         }
+        deliverUserMessage(item.env, item.msg);
+        // If a run started, the rest of the queue waits for agent_settled.
+        return ctxRef ? !ctxRef.isIdle() : false;
+      });
+      broadcastBusy();
+      return;
+    }
+    case "cancel": {
+      try {
+        ctxRef?.abort();
+      } catch (err) {
+        log("warn", `cancel failed: ${String(err)}`);
+      }
+      return;
+    }
+    case "action": {
+      void handleAction(msg, env.from ?? "");
+      return;
+    }
+    default: {
+      log("warn", `unknown client message type: ${JSON.stringify(msg)}`);
+    }
+  }
+};
+
+const broadcastBusy = (): void => {
+  broadcast({ type: "busy_state", busy: queue.busy, queued: queue.queued });
+};
+
+const handleAction = async (
+  action: Extract<ClientMsg, { type: "action" }>,
+  fromClient: string,
+): Promise<void> => {
+  const ctx = ctxRef;
+  const reply = (msg: AgentMsg): void => {
+    if (fromClient) sendToClient(fromClient, msg);
+    else broadcast(msg);
+  };
+  try {
+    switch (action.action) {
+      case "compact": {
+        if (!ctx) return reply({ type: "action_error", action: "compact", message: "no session context" });
+        ctx.compact({
+          onComplete: () => reply({ type: "action_ok", action: "compact" }),
+          onError: (err) =>
+            reply({ type: "action_error", action: "compact", message: String(err?.message ?? err) }),
+        });
         return;
       }
-      case "action": {
-        void handleAction(msg, env.from ?? "");
+      case "new": {
+        reply({ type: "action_ok", action: "new" });
+        // Session replacement goes through the registered command (its ctx
+        // is the only safe place for newSession()).
+        piRef?.sendUserMessage("/pitether-new-session", { expandPromptTemplates: true });
         return;
+      }
+      case "model_set": {
+        if (!ctx) return reply({ type: "action_error", action: "model_set", message: "no session context" });
+        const model = ctx.modelRegistry.find(action.provider, action.model_id);
+        if (!model) {
+          return reply({
+            type: "action_error",
+            action: "model_set",
+            message: `model not found: ${action.provider}/${action.model_id}`,
+          });
+        }
+        const ok = await piRef?.setModel(model);
+        return reply(
+          ok
+            ? { type: "action_ok", action: "model_set" }
+            : { type: "action_error", action: "model_set", message: "model not available (auth?)" },
+        );
+      }
+      case "thinking_set": {
+        if (!THINKING_LEVELS.includes(action.level)) {
+          return reply({
+            type: "action_error",
+            action: "thinking_set",
+            message: `invalid thinking level: ${action.level}`,
+          });
+        }
+        piRef?.setThinkingLevel(action.level as never);
+        return reply({ type: "action_ok", action: "thinking_set" });
+      }
+      case "list_models": {
+        if (!ctx) return reply({ type: "action_error", action: "list_models", message: "no session context" });
+        const models: WireModel[] = ctx.modelRegistry.getAvailable().map((m) => ({
+          id: m.id,
+          name: m.name,
+          provider: m.provider,
+          reasoning: m.reasoning,
+          context_window: m.contextWindow,
+        }));
+        const current = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
+        return reply({ type: "models_list", models, current });
       }
       default: {
-        log("warn", `unknown client message type: ${JSON.stringify(msg)}`);
+        return reply({ type: "action_error", action: "unknown", message: "unsupported action" });
       }
     }
-  };
+  } catch (err) {
+    reply({
+      type: "action_error",
+      action: String(action.action),
+      message: String(err),
+    });
+  }
+};
 
-  const buildContent = (msg: Extract<ClientMsg, { type: "user_message" }>): unknown => {
-    const validated = msg.images ? validateImages(msg.images) : { ok: true as const, images: [] };
-    if (!validated.ok || validated.images.length === 0) return msg.text;
-    return [
-      ...validated.images.map((img) => ({ type: "image", data: img.data, mimeType: img.mime })),
-      { type: "text", text: msg.text },
-    ];
-  };
+// ---- lifecycle wiring (factory) ----
 
-  const broadcastBusy = (): void => {
-    broadcast({ type: "busy_state", busy: queue.busy, queued: queue.queued });
-  };
-
-  const handleAction = async (
-    action: Extract<ClientMsg, { type: "action" }>,
-    fromClient: string,
-  ): Promise<void> => {
-    const ctx = ctxRef;
-    const reply = (msg: AgentMsg): void => {
-      if (fromClient) sendToClient(fromClient, msg);
-      else broadcast(msg);
-    };
-    try {
-      switch (action.action) {
-        case "compact": {
-          if (!ctx) return reply({ type: "action_error", action: "compact", message: "no session context" });
-          ctx.compact({
-            onComplete: () => reply({ type: "action_ok", action: "compact" }),
-            onError: (err) =>
-              reply({ type: "action_error", action: "compact", message: String(err?.message ?? err) }),
-          });
-          return;
-        }
-        case "new": {
-          reply({ type: "action_ok", action: "new" });
-          // Session replacement goes through the registered command (its ctx
-          // is the only safe place for newSession()).
-          pi.sendUserMessage("/pitether-new-session", { expandPromptTemplates: true });
-          return;
-        }
-        case "model_set": {
-          if (!ctx) return reply({ type: "action_error", action: "model_set", message: "no session context" });
-          const model = ctx.modelRegistry.find(action.provider, action.model_id);
-          if (!model) {
-            return reply({
-              type: "action_error",
-              action: "model_set",
-              message: `model not found: ${action.provider}/${action.model_id}`,
-            });
-          }
-          const ok = await pi.setModel(model);
-          return reply(
-            ok
-              ? { type: "action_ok", action: "model_set" }
-              : { type: "action_error", action: "model_set", message: "model not available (auth?)" },
-          );
-        }
-        case "thinking_set": {
-          if (!THINKING_LEVELS.includes(action.level)) {
-            return reply({
-              type: "action_error",
-              action: "thinking_set",
-              message: `invalid thinking level: ${action.level}`,
-            });
-          }
-          pi.setThinkingLevel(action.level as never);
-          return reply({ type: "action_ok", action: "thinking_set" });
-        }
-        case "list_models": {
-          if (!ctx) return reply({ type: "action_error", action: "list_models", message: "no session context" });
-          const models: WireModel[] = ctx.modelRegistry.getAvailable().map((m) => ({
-            id: m.id,
-            name: m.name,
-            provider: m.provider,
-            reasoning: m.reasoning,
-            context_window: m.contextWindow,
-          }));
-          const current = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
-          return reply({ type: "models_list", models, current });
-        }
-        default: {
-          return reply({ type: "action_error", action: "unknown", message: "unsupported action" });
-        }
-      }
-    } catch (err) {
-      reply({
-        type: "action_error",
-        action: String(action.action),
-        message: String(err),
-      });
-    }
-  };
-
-  // ---- lifecycle ----
+export default function (pi: ExtensionAPI) {
+  piRef = pi;
 
   pi.registerCommand("pitether-new-session", {
     description: "Internal: start a fresh PiTether session",
@@ -317,7 +332,7 @@ export default function (pi: ExtensionAPI) {
             session.shared = shared;
             session.sealed = true;
             clients.set(control.client, session);
-            // Plaintext handshake ack; everything after is sealed.
+            // Sealed ack; everything after this frame is sealed.
             sendToClient(control.client, { type: "key_exchange_ok" });
           } catch (err) {
             log("warn", `key exchange failed for ${control.client}: ${String(err)}`);
@@ -326,7 +341,8 @@ export default function (pi: ExtensionAPI) {
       },
       onMsg: (text) => {
         try {
-          const env = asEnvelope({ type: "msg", body: JSON.parse(text) as Envelope });
+          const frame = decodeFrame(text);
+          const env = asEnvelope(frame);
           if (!env.from) return;
           if (!clients.has(env.from)) {
             clients.set(env.from, { sealed: typeof env.ct === "string" });
@@ -340,7 +356,18 @@ export default function (pi: ExtensionAPI) {
     conn.start();
   });
 
-  pi.on("session_shutdown", async () => {
+  pi.on("session_shutdown", async (event) => {
+    const reason = (event as { reason?: string }).reason;
+    if (reason === "new" || reason === "resume" || reason === "fork") {
+      // Session replacement (e.g. the pitether "new" action): the relay
+      // connection and its sealed client sessions are connection-scoped,
+      // not session-scoped — keep them alive and only drop the mirror.
+      // Tearing the connection down here would strand connected clients
+      // (they keep sealing frames for keys the fresh connection never saw).
+      history.clear();
+      ctxRef = null;
+      return;
+    }
     conn?.stop();
     conn = null;
     clients.clear();
