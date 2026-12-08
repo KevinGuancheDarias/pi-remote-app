@@ -111,17 +111,23 @@ pub enum Control {
         #[serde(default = "crate::default_version")]
         version: u32,
     },
-    /// Relay → bridge/client: auth accepted; connection is live. `user`
-    /// is only set on the client path.
+    /// Relay → bridge/client: auth accepted; connection is live. `user` is
+    /// only set on the client path; `bridge_x25519` lets a reconnecting
+    /// client start an E2EE session without re-login.
     AuthOk {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         user: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bridge_x25519: Option<String>,
     },
     /// Client → bridge (brokered by relay): ephemeral X25519 pubkey for a
     /// sealed-box session. Relay forwards verbatim; it learns nothing.
     ClientKey { client: String, pubkey: String },
     /// Bridge → client: sealed-box session established for this connection.
     KeyExchangeOk { client: String },
+    /// Relay → bridge: a client connection just authenticated in the room.
+    /// The bridge should (re)send `session_history` to it.
+    ClientConnected { client: String },
     /// Either direction: fatal error; connection is closed after sending.
     Error { code: String, message: String },
     /// Application-level keepalive (relay pings at protocol level; this is

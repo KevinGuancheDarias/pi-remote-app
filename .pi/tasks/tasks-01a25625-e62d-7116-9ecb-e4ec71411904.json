@@ -5,34 +5,34 @@
       "id": "1",
       "subject": "Phase 0: cargo workspace scaffold + LICENSE + CI",
       "description": "cargo init workspace, members protocol/relay/pir/client, edition 2024, MIT LICENSE, .gitignore, GitHub Actions CI",
-      "status": "in_progress",
+      "status": "completed",
       "metadata": {},
       "blocks": [],
       "blockedBy": [],
       "createdAt": 1796741759398,
-      "updatedAt": 1796741761872
+      "updatedAt": 1796742014101
     },
     {
       "id": "2",
       "subject": "protocol crate: frames + crypto + tests",
       "description": "Control frames, routing envelope, message vocabulary, seal/open, argon2, ed25519; unit tests",
-      "status": "pending",
+      "status": "completed",
       "metadata": {},
       "blocks": [],
       "blockedBy": [],
       "createdAt": 1796741759399,
-      "updatedAt": 1796741759399
+      "updatedAt": 1796742014102
     },
     {
       "id": "3",
       "subject": "relay crate: WS router + integration tests",
       "description": "axum WS router, bridge Ed25519 auth, client login/token, rooms, rate limiting, audit log, frame cap, integration tests",
-      "status": "pending",
+      "status": "in_progress",
       "metadata": {},
       "blocks": [],
       "blockedBy": [],
       "createdAt": 1796741759399,
-      "updatedAt": 1796741759399
+      "updatedAt": 1796742829746
     },
     {
       "id": "4",

@@ -57,4 +57,6 @@ pub enum Error {
     Base64(#[from] base64::DecodeError),
     #[error("authentication failed: {0}")]
     Auth(String),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
 }
