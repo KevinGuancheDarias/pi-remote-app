@@ -139,6 +139,13 @@ async fn main() -> Result<()> {
                     room,
                 },
         } => {
+            tracing_subscriber::fmt()
+                .with_env_filter(
+                    tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+                        "pitether_relay=debug,info".parse().expect("valid filter")
+                    }),
+                )
+                .init();
             let relay = pitether_relay::Relay::new(pitether_relay::Config {
                 bind,
                 data_dir: data_dir.unwrap_or_else(pir::default_data_dir),
