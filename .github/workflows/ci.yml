@@ -53,3 +53,45 @@ jobs:
           npm ci || npm install
           npm test
           npm run typecheck
+      - name: mock-llm tests
+        run: node --test test-lab/mock-llm/server.test.mjs
+
+  e2e:
+    # Best-effort containerised lab: build the image (PWA prebuilt with
+    # trunk), boot it, run the Playwright suite against it. The relay-kill
+    # spec drives the LOCAL lab control script, so it is excluded here.
+    # Non-blocking while the podman/trunk toolchain in CI is brittle; the
+    # local lab (test-lab/run.sh) is the primary E2E path.
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: trunk
+      - uses: Swatinem/rust-cache@v2
+      - name: Build PWA
+        run: cd client && trunk build
+      - name: Build lab image
+        run: podman build -t pitether-lab -f test-lab/Containerfile .
+      - name: Run lab container
+        run: |
+          podman run -d --name pitether-lab \
+            -p 127.0.0.1:13075:3075 -p 127.0.0.1:8080:8080 pitether-lab
+          for i in $(seq 1 90); do
+            curl -sf http://127.0.0.1:8080/ >/dev/null && break
+            sleep 2
+          done
+      - name: Playwright E2E
+        run: |
+          cd test-lab/e2e
+          npm install
+          npx playwright install --with-deps chromium
+          WEB_PORT=8080 RELAY_PORT=13075 npx playwright test --grep-invert "relay kill"
+      - name: Dump lab logs
+        if: failure()
+        run: podman logs pitether-lab || true
