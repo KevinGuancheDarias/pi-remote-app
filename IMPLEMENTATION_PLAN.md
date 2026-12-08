@@ -47,8 +47,9 @@ hosting, app-store distribution, E2EE across multiple devices/owners (single own
   authenticates each once, routes framed messages between them by room. No business logic.
 - **CLI (`pir`)** = Rust binary: `pir setup` (config + QR pairing), `pir relay` (run/install
   the relay as a service), `pir tunnel`. All operational tooling lives here, not in the bridge.
-- **Client** = PWA/web first (installable, push via web push later). Native app only if
-  the PWA hits a real wall (background notifications quality).
+- **Web client** = **Leptos** (Rust→WASM, decided). Installable PWA; shares the
+  `protocol` crate's serde frame types with the relay/CLI where shapes match.
+- **Android app** = pending framework research (see §5 open questions).
 
 ### Wire protocol (v1 sketch)
 
@@ -118,8 +119,9 @@ Transport: JSON lines over WebSocket. Frames:
 
 ### Phase 3 — Web client (2–4 days)
 
-- Installable PWA: chat view with streaming markdown, tool-call collapsibles, diff view
-  for edits, model/thinking pickers, compact/new buttons, image attach.
+- **Leptos** (Rust→WASM), installable PWA: chat view with streaming markdown,
+  tool-call collapsibles, diff view for edits, model/thinking pickers, compact/new
+  buttons, image attach.
 - Reconnect + history substitution; multi-device (two browsers) sanity check.
 - **Exit criterion:** daily-drivable from the phone on LAN/tailnet.
 
@@ -153,10 +155,11 @@ Transport: JSON lines over WebSocket. Frames:
 - [ ] License: MIT vs Apache-2.0
 - [ ] Repo layout: bridge (TS) inside this repo (polyglot) or separate repo?
       (Recommendation: monorepo, `bridge/` excluded from cargo workspace)
-- [ ] Client language: TypeScript vs Rust→WASM (Leptos/Yew/Dioxus)? Per the Rust-everywhere
-      policy WASM is the default candidate, but decide in phase 3 with a spike: weigh
-      iteration speed, bundle size, web-push support. Either way the client is disposable
-      relative to the protocol — don't over-invest.
+- [x] ~~Client language~~ — **decided: Leptos** (Rust→WASM) for the web client.
+- [ ] **Android app framework**: research in flight on the 2026 Rust-native Android
+      landscape (iced/slint/makepad maturity, Tauri Mobile v2, Dioxus mobile, Rust-core +
+      Kotlin shell). Requirements: streaming chat UI, background WS + notifications, QR
+      scanning. Decide once the research note lands in `docs/`.
 - [ ] Single relay for many rooms vs one relay per user (recommendation: many rooms,
       one account token — keeps the router dumb)
 - [ ] Name: `pi-remote-app` is the repo; user-facing product name TBD

@@ -15,7 +15,8 @@ This project adds three pieces so you can follow and drive your sessions from a 
 | **Bridge** | TypeScript (Pi extension) | Runs *inside* a live Pi session. Mirrors output/tool activity to the relay; turns incoming phone prompts into agent turns via the Pi extension API. The only TS component — Pi extensions must be JS/TS (loaded by jiti in Node). |
 | **Relay** | Rust (this repo) | Thin WebSocket router: authenticates the bridge and clients, routes messages, nothing more. Self-hosted; you control the trust boundary. |
 | **CLI** | Rust (this repo) | Setup wizard, QR pairing, relay control/tunnel, service install — all user-facing tooling is Rust. The bridge stays a thin pipe into it. |
-| **Client** | Web app (PWA) | Chat UI with streaming output, tool-call visibility, and session actions (compact, new session, model/thinking switch). Language decision (TS vs Rust→WASM) deferred — see plan. |
+| **Client** | Web app: **Leptos** (Rust→WASM) | Chat UI with streaming output, tool-call visibility, and session actions (compact, new session, model/thinking switch). |
+| **Android app** | TBD (research pending) | Native Android; framework choice under research — see `docs/` notes and plan §5. |
 
 ## Why not just use remote-pi?
 
