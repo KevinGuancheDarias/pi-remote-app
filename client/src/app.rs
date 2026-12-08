@@ -19,8 +19,12 @@ const READY_STATE_OPEN: u16 = 1;
 
 // ---- globals ----
 
-/// The single app-wide driver. Created lazily on first use (from inside the
-/// App component, so a reactive owner exists); `RwSignal` is Copy.
+/// The single app-wide driver. Created lazily on first use, deliberately
+/// OUTSIDE any reactive owner: `ArenaItem` only registers the node with the
+/// current owner, and an unregistered node is never disposed. (Pinning it to
+/// a kept-alive owner instead still got torn down when leptos cleaned up
+/// sibling roots during session churn — an immortal global is the robust
+/// shape here.) `RwSignal` is Copy, so the OnceLock handle is cheap.
 fn driver() -> RwSignal<Driver> {
     static DRIVER: OnceLock<RwSignal<Driver>> = OnceLock::new();
     *DRIVER.get_or_init(|| RwSignal::new(Driver::default()))
@@ -52,12 +56,21 @@ thread_local! {
 /// Mutate the driver, returning the closure's result.
 fn driver_mut<R>(f: impl FnOnce(&mut Driver) -> R) -> R {
     let mut out: Option<R> = None;
+    // Writes stay TRACKED even from event handlers/timers: that is what
+    // notifies the view closures. Only reads outside a tracking context use
+    // the untracked variants below.
     driver().update(|d| out = Some(f(d)));
     out.expect("driver update ran synchronously")
 }
 
 /// Entry point (called from main on wasm32).
 pub fn run() {
+    console_error_panic_hook::set_once();
+    // Touch the driver BEFORE mounting: no reactive owner is current here,
+    // so the signal's arena node registers with nobody and is never
+    // disposed. If the first access happened inside a component, the node
+    // would be owned (and disposed) by that component.
+    let _ = driver();
     leptos::mount::mount_to_body(App);
 }
 
@@ -142,7 +155,41 @@ fn relay_url() -> String {
     )
 }
 
+/// Minimal percent-decoding for query values (no deps).
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("zz");
+                match u8::from_str_radix(hex, 16) {
+                    Ok(b) => {
+                        out.push(b);
+                        i += 3;
+                    }
+                    Err(_) => {
+                        out.push(bytes[i]);
+                        i += 1;
+                    }
+                }
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn normalize_ws(url: &str) -> String {
+    let url = percent_decode(url.trim());
     let url = url.trim();
     if url.starts_with("ws://") || url.starts_with("wss://") {
         url.to_string()
@@ -210,7 +257,7 @@ fn connect() {
                 ui.pending.borrow_mut().take().or_else(|| {
                     let auth = ui.auth.borrow();
                     auth.as_ref().and_then(|a| {
-                        driver().with(|d| d.resume_frame(&a.token, &a.device_id).ok())
+                        driver().with_untracked(|d| d.resume_frame(&a.token, &a.device_id).ok())
                     })
                 })
             });
@@ -250,7 +297,7 @@ fn connect() {
 }
 
 fn schedule_reconnect() {
-    let attempts = driver().with(|d| d.attempts);
+    let attempts = driver().with_untracked(|d| d.attempts);
     let delay = backoff_delay(attempts);
     web_sys::console::log_1(
         &format!("reconnecting in {}s (attempt {attempts})", delay.as_secs()).into(),
@@ -269,18 +316,19 @@ fn apply_effects(effects: Vec<Effect>) {
                 UI.with(|ui| *ui.auth.borrow_mut() = Some(auth));
                 driver().update(|d| d.on_connected());
                 request_notification_permission();
-                // Ask for the model list so the picker populates.
-                if let Some(frame) =
-                    driver_mut(|d| d.send_action(Action::ListModels).ok().flatten())
-                {
-                    send_on_socket(frame);
-                }
             }
             Effect::ClearAuth => {
                 clear_saved_auth();
                 UI.with(|ui| *ui.auth.borrow_mut() = None);
             }
             Effect::NotifyDone { aborted } => maybe_notify(aborted),
+            Effect::RequestModels => {
+                if let Some(frame) =
+                    driver_mut(|d| d.send_action(Action::ListModels).ok().flatten())
+                {
+                    send_on_socket(frame);
+                }
+            }
         }
     }
 }
@@ -305,12 +353,16 @@ fn App() -> impl IntoView {
         connect();
     }
 
+    // Gate the login/chat branch on a memoized bool: reading the whole
+    // Driver signal here would re-evaluate (and fully REMOUNT ChatView) on
+    // every state change — chunks, busy flags, anything — which is both a
+    // focus-killer and, once a history replay lands, an update storm.
+    let logged_in = Memo::new(move |_| driver().with(|d| d.session.auth.is_some()));
     view! {
         <div class="app">
             <StatusBar />
             {move || {
-                let logged_in = driver().with(|d| d.session.auth.is_some());
-                if logged_in {
+                if logged_in.get() {
                     view! { <ChatView /> }.into_any()
                 } else {
                     view! { <LoginView /> }.into_any()
@@ -435,11 +487,22 @@ fn LoginView() -> impl IntoView {
     }
 }
 
+/// Value of an `input`/`textarea`/`select` event target.
 fn event_target_value(ev: &web_sys::Event) -> String {
-    ev.target()
-        .and_then(|t| t.dyn_into::<HtmlInputElement>().ok())
-        .map(|i| i.value())
-        .unwrap_or_default()
+    use wasm_bindgen::JsCast;
+    let Some(target) = ev.target() else {
+        return String::new();
+    };
+    if let Some(i) = target.dyn_ref::<HtmlInputElement>() {
+        return i.value();
+    }
+    if let Some(t) = target.dyn_ref::<web_sys::HtmlTextAreaElement>() {
+        return t.value();
+    }
+    if let Some(s) = target.dyn_ref::<web_sys::HtmlSelectElement>() {
+        return s.value();
+    }
+    String::new()
 }
 
 #[component]

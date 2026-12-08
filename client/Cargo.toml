@@ -38,6 +38,7 @@ uuid = { version = "1", features = ["v4", "js"] }
 url = "2"
 # Makes getrandom's OsRng work on wasm32-unknown-unknown (sealed-box salts).
 getrandom = { version = "0.2", features = ["js"] }
+console_error_panic_hook = "0.1"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies.web-sys]
 version = "0.3"

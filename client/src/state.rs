@@ -90,6 +90,8 @@ pub enum Effect {
     SendFrame(String),
     /// The turn finished — notify if the tab is hidden.
     NotifyDone { aborted: bool },
+    /// Connection is ready (post key-exchange on v2): ask for the model list.
+    RequestModels,
     /// Save these credentials for reconnects.
     PersistAuth(AuthInfo),
     /// Drop saved credentials (auth rejected).
@@ -349,8 +351,10 @@ impl Driver {
                 };
                 self.session.auth = Some(auth.clone());
                 let mut effects = vec![Effect::PersistAuth(auth)];
-                if let Some(pubkey) = bridge_x25519 {
-                    effects.extend(self.begin_e2ee(pubkey));
+                match bridge_x25519 {
+                    Some(pubkey) => effects.extend(self.begin_e2ee(pubkey)),
+                    // v1: channel is plaintext from the start.
+                    None => effects.push(Effect::RequestModels),
                 }
                 effects
             }
@@ -359,14 +363,21 @@ impl Driver {
                 bridge_x25519,
                 ..
             } => {
-                if let (Some(auth), Some(pubkey)) = (self.session.auth.clone(), bridge_x25519) {
-                    let _ = user;
-                    self.begin_e2ee(pubkey)
-                        .into_iter()
-                        .chain(std::iter::once(Effect::PersistAuth(auth)))
-                        .collect()
-                } else {
-                    Vec::new()
+                let _ = user;
+                match (self.session.auth.clone(), bridge_x25519) {
+                    (Some(auth), Some(pubkey)) => {
+                        let mut effects = self.begin_e2ee(pubkey);
+                        effects.push(Effect::PersistAuth(auth));
+                        effects
+                    }
+                    // v1 resume: still "connected" — the status flip runs
+                    // through PersistAuth, so never drop it here (this path
+                    // hits whenever the client outpaces the bridge on a
+                    // relay restart).
+                    (Some(auth), None) => {
+                        vec![Effect::PersistAuth(auth), Effect::RequestModels]
+                    }
+                    (None, _) => Vec::new(),
                 }
             }
             Control::Error { code, message } => {
@@ -475,12 +486,20 @@ impl Driver {
                 Vec::new()
             }
             AgentMsg::ActionOk { action, data } => {
-                if action == "thinking_set" {
-                    self.session.thinking_level = data
-                        .as_ref()
-                        .and_then(|d| d.get("level"))
-                        .and_then(Value::as_str)
-                        .map(str::to_string);
+                match action.as_str() {
+                    "thinking_set" => {
+                        self.session.thinking_level = data
+                            .as_ref()
+                            .and_then(|d| d.get("level"))
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                    }
+                    // A new session wiped the bridge's history mirror; the
+                    // client must drop its local transcript to stay in sync.
+                    "new" => {
+                        self.session.turns.clear();
+                    }
+                    _ => {}
                 }
                 Vec::new()
             }
@@ -491,7 +510,8 @@ impl Driver {
             AgentMsg::KeyExchangeOk => {
                 self.e2ee.awaiting_ok = false;
                 self.session.sealed = true;
-                Vec::new()
+                // Only now is the channel fully up: request the model list.
+                vec![Effect::RequestModels]
             }
             AgentMsg::Error { code, message } => {
                 self.session.last_error = Some(format!("{code}: {message}"));
@@ -991,6 +1011,45 @@ mod tests {
             vec![(String::new(), "new file".to_string())]
         );
         assert!(diff_pairs_from_args("bash", &json!({})).is_empty());
+    }
+
+    #[test]
+    fn v1_token_resume_marks_connected() {
+        // The client outpacing the bridge on a relay restart: AuthOk with
+        // no bridge key must still persist auth + flip status via the
+        // PersistAuth effect (the app calls on_connected on it).
+        let mut d = Driver::new();
+        d.session.auth = Some(AuthInfo {
+            token: "tok".into(),
+            user: "kev".into(),
+            device_id: "dev".into(),
+            room: "default".into(),
+        });
+        let auth_ok = Frame::control(&Control::AuthOk {
+            user: Some("kev".into()),
+            bridge_x25519: None,
+        })
+        .unwrap();
+        let effects = d.handle_text(&pitether_protocol::encode_frame(&auth_ok).unwrap());
+        assert!(effects.contains(&Effect::RequestModels));
+        assert!(
+            effects.iter().any(|e| matches!(e, Effect::PersistAuth(_))),
+            "v1 resume must emit PersistAuth so the UI flips to connected"
+        );
+    }
+
+    #[test]
+    fn new_session_action_clears_local_transcript() {
+        let mut d = Driver::new();
+        d.send_user_message("stale", vec![]).unwrap();
+        assert_eq!(d.session.turns.len(), 1);
+        d.handle_text(&bridge_frame(
+            "n1",
+            None,
+            &json!({"type":"action_ok","action":"new"}),
+            None,
+        ));
+        assert_eq!(d.session.turns.len(), 0);
     }
 
     #[test]
