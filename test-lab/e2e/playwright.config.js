@@ -1,6 +1,6 @@
 import { defineConfig } from "@playwright/test";
 
-const webPort = process.env.WEB_PORT ?? "8080";
+const webPort = process.env.WEB_PORT ?? "18081";
 const relayPort = process.env.RELAY_PORT ?? "13075";
 
 export default defineConfig({

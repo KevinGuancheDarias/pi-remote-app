@@ -15,7 +15,9 @@ LOGS="$ART/logs"
 
 RELAY_PORT="${RELAY_PORT:-13075}"
 MOCK_PORT="${MOCK_PORT:-18099}"
-WEB_PORT="${WEB_PORT:-8080}"
+# Default 18081 (not 8080): 8080 is commonly taken on dev hosts; the lab must
+# never silently EADDRINUSE and serve the wrong app to the E2E suite.
+WEB_PORT="${WEB_PORT:-18081}"
 LAB_USER="${LAB_USER:-lab}"
 LAB_PASS="${LAB_PASS:-labpass}"
 CARGO="${CARGO:-cargo}"
