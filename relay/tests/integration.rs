@@ -533,3 +533,61 @@ async fn history_event_shape() {
     let back: HistoryEvent = serde_json::from_str(&json).unwrap();
     assert_eq!(back.kind, "agent_chunk");
 }
+
+#[tokio::test]
+async fn stale_client_route_is_dropped_not_fatal() {
+    let h = Harness::new().await;
+    let mut bridge = h.auth_bridge(false).await;
+    let (client, _token, _, _) = h.login("kevin", "s3cret!", "dev-stale", 1).await;
+
+    // Bridge learns the client id.
+    let client_id = match Harness::wait_control(&mut bridge, |c| {
+        matches!(c, Control::ClientConnected { .. })
+    })
+    .await
+    {
+        Control::ClientConnected { client } => client,
+        other => panic!("expected client_connected, got {other:?}"),
+    };
+
+    // Client leaves; the relay unregisters it.
+    drop(client);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    // Bridge routes a frame at the now-stale id: the relay must drop it
+    // silently — no error frame, and the bridge connection must survive.
+    Harness::send_msg(
+        &mut bridge,
+        &body_plain(
+            To::Client(client_id.clone()),
+            "m-stale",
+            &serde_json::json!({"type": "cancel"}),
+        ),
+    )
+    .await;
+    let next = tokio::time::timeout(Duration::from_millis(600), bridge.next()).await;
+    match next {
+        Err(_) => {} // no frame within the window: exactly what we want
+        Ok(Some(Ok(TsMessage::Text(t)))) => {
+            let frame = decode_frame(t.as_str()).unwrap();
+            assert!(
+                !matches!(frame.as_control(), Ok(Control::Error { .. })),
+                "stale route produced an error frame: {t}"
+            );
+        }
+        Ok(other) => panic!("unexpected frame on bridge socket: {other:?}"),
+    }
+    // Proof of life below doubles as the "not closed" assertion: a dropped
+    // socket could not deliver the next client_connected.
+
+    // Proof of life: a fresh client still reaches the bridge.
+    let (_c2, _t2, _, _) = h.login("kevin", "s3cret!", "dev-new", 1).await;
+    match Harness::wait_control(&mut bridge, |c| {
+        matches!(c, Control::ClientConnected { .. })
+    })
+    .await
+    {
+        Control::ClientConnected { client } => assert_ne!(client, client_id),
+        other => panic!("expected client_connected, got {other:?}"),
+    }
+}

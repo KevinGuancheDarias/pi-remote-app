@@ -190,6 +190,15 @@ impl Relay {
         }
     }
 
+    /// Ids of clients currently authenticated in `room`.
+    pub async fn existing_clients(&self, room: &str) -> Vec<String> {
+        let rooms = self.rooms.lock().await;
+        rooms
+            .get(room)
+            .map(|r| r.clients.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
     /// Bridge X25519 key offered by the live bridge in `room`.
     pub async fn live_bridge_x25519(&self, room: &str) -> Option<String> {
         let rooms = self.rooms.lock().await;

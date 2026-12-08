@@ -331,6 +331,13 @@ async fn handle_control(
                         Some(&room),
                         Some(conn_id),
                     ));
+                    // Clients that authenticated while the bridge was away
+                    // never got a `client_connected` notice — send one now
+                    // so the bridge replays history to each of them.
+                    for client_id in relay.existing_clients(&room).await {
+                        let notify = Control::ClientConnected { client: client_id };
+                        let _ = out_tx.send(control_message(&notify)).await;
+                    }
                     Step::Continue
                 }
                 Err(code) => {
@@ -635,12 +642,13 @@ async fn handle_msg(
                         .send_to_client(room, &client_id, msg_message(&routed).await)
                         .await;
                     if !ok {
-                        let _ = out_tx
-                            .send(error_message(
-                                "unknown_client",
-                                format!("no client {client_id} in room"),
-                            ))
-                            .await;
+                        // Stale client id (client disconnected, or the room
+                        // was re-seeded after a relay restart): drop the
+                        // frame. Client ids churn on every reconnect, so an
+                        // error frame at the bridge would be pure noise —
+                        // and a bridge that keeps broadcasting to a stale
+                        // id must never be penalised for it.
+                        tracing::debug!("dropping msg to stale client {client_id}");
                     }
                 }
                 To::All => {
