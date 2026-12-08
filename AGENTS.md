@@ -56,8 +56,10 @@ if ever needed, is just `pi --mode rpc` with the same extension loaded inside.
 - **E2E-encryption-friendly from day 1:** routing frames carry an opaque `ct` payload
   so sealing it later is a drop-in. v1 may ship plaintext-over-wss but must not add
   relay-side parsing that would break that.
-- **Tool approval must be deny-by-default on timeout** (fail-safe, like Pi's own
-  `tool_call` handler error semantics).
+- **Tool approval from the phone is OUT of scope** (owner decision): no
+  `tool_call` gate, no `ui_request/ui_response` prompts — approvals are answered
+  in Pi's own UI/terminal. Relay rate limiting is **login-only** (brute-force
+  protection).
 - **Track current Pi APIs.** The predecessor project froze and rotted because Pi's
   extension API churns. Prefer stable events (`agent_settled`, not `agent_end`, for
   idle detection). Pin a peer-dependency range and test against latest Pi.
@@ -101,6 +103,7 @@ if ever needed, is just `pi --mode rpc` with the same extension loaded inside.
   types, and the Leptos web client are Rust. The bridge is TS by hard constraint (Pi
   extension loader is Node/jiti) — keep it minimal: pairing/config handoff and the event
   mirror, nothing else. Android framework choice pending research (plan §5).
+- License: **MIT** (decided by owner).
 - Rust: edition 2024, `cargo fmt` + `cargo clippy -D warnings` clean before commit.
   (Phase 0 — `cargo init`, CI, license file — not yet done; if starting it, follow
   IMPLEMENTATION_PLAN.md §3 Phase 0.)

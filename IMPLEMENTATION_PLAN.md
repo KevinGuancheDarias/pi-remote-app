@@ -8,8 +8,8 @@ ideas below reference it.
 ## 1. Goals & non-goals
 
 **Goal:** run `pi` normally on my machine; from my phone, watch the session stream, send
-prompts (queued or steering), see tool calls, approve/answer interactive prompts, and run
-a small set of session actions. One user, one relay I host.
+prompts (queued or steering), see tool calls, and run a small set of session actions.
+One user, one relay I host.
 
 **Non-goals (v1):** agent mesh (Pi↔Pi), daemon supervision/cron fleet, multi-tenant
 hosting, app-store distribution, E2EE across multiple devices/owners (single owner only).
@@ -18,11 +18,9 @@ hosting, app-store distribution, E2EE across multiple devices/owners (single own
 
 1. **E2E encryption of message payloads** — relay routes opaque ciphertext (their `ct` is
    plain base64(JSON); Noise code was rolled back).
-2. **Tool approval / prompt answering from the phone** — remote-pi's gate is disabled;
-   Pi's extension API (`tool_call` blocking, `ctx.ui` request/response) makes it doable.
-3. **Small surface** — no mesh, no notary blob, no supervisor. Every piece must earn
+2. **Small surface** — no mesh, no notary blob, no supervisor. Every piece must earn
    its complexity.
-4. **Tracks current Pi** — built against today's extension API (e.g. `agent_settled`,
+3. **Tracks current Pi** — built against today's extension API (e.g. `agent_settled`,
    `deliverAs`), not a 4-month-old snapshot.
 
 ## 2. Architecture
@@ -76,8 +74,9 @@ Transport: JSON lines over WebSocket. Frames:
 - Message vocabulary: start from remote-pi's proven set (~35 types) trimmed to what we
   ship: `user_message{text, images?}`, `agent_chunk{delta}`, `tool_request/tool_result`,
   `agent_done`, `error`, `cancel`, `session_sync`, actions (`compact`, `new`, `model_set`,
-  `thinking_set`, `list_models` → `action_ok/action_error`), approvals
-  (`ui_request/ui_response`). Correlate turns by client-assigned message id (`in_reply_to`).
+  `thinking_set`, `list_models` → `action_ok/action_error`). No approval prompts
+  (`ui_request/ui_response`) — out of scope. Correlate turns by client-assigned
+  message id (`in_reply_to`).
 - Liveness: relay pings; clients watchdog ~70s idle; reconnect with `[1,2,5,10,30]s` cap.
 - History sync on reconnect: bridge keeps an in-memory buffer fed by `message_end` and
   replays `session_history` (full substitution, client replaces local cache).
@@ -92,8 +91,6 @@ Transport: JSON lines over WebSocket. Frames:
 - Outbound: subscribe `message_update` (text deltas), `tool_execution_start/end`,
   `agent_end`, `turn_start/end`; mirror `input` for terminal typing; publish busy/model
   state.
-- Approvals: intercept via `tool_call` event + `ctx.ui` request/response bridge; phone
-  renders select/confirm; timeout → deny (fail-safe).
 - Actions: `ctx.compact()`, `ctx.newSession()`, `pi.setModel()`, `pi.setThinkingLevel()`,
   `ctx.modelRegistry.getAvailable()`.
 - Hygiene: filter internal preview messages from `context` events and compaction so they
@@ -106,7 +103,7 @@ Transport: JSON lines over WebSocket. Frames:
 - `cargo init` workspace: crates `relay` (binary), `pir` (CLI binary),
   `protocol` (shared types: frames, envelope, crypto helpers, reused by relay+CLI),
   `bridge` stays TS outside the workspace (documented).
-- Choose license (recommend MIT to match the ecosystem; Apache-2.0 if patent grant wanted).
+- License: **MIT** (decided) — add the LICENSE file here.
 - CI: fmt, clippy, test on GitHub Actions. rustfmt + cargo-deny.
 - ADR-style note in `docs/` recording the E2EE-later decision and why.
 
@@ -128,24 +125,33 @@ Transport: JSON lines over WebSocket. Frames:
   HTML page).
 - **Exit criterion:** send a prompt from the browser client, watch the real session
   stream back, kill wifi mid-turn, reconnect, get history.
+- **Containerized test lab (podman):** a `Containerfile` image installing Pi + the
+  relay + the bridge, configured together. Pi runs headless (`pi --mode rpc` with the
+  bridge loaded); a small **mock OpenAI-compatible provider** (canned streamed
+  responses) keeps tests deterministic and free of real API tokens. Headless-browser
+  tests (Playwright) drive the PWA against it: prompt in → stream out, reconnect +
+  history replay, concurrent devices. The same image seeds the Phase 5 one-command
+  self-host demo. Keep podman an *asset*, not a dependency — relay and protocol tests
+  must run without it.
 
 ### Phase 3 — Web client (2–4 days)
 
 - **Leptos** (Rust→WASM), installable PWA: chat view with streaming markdown,
   tool-call collapsibles, diff view for edits, model/thinking pickers, compact/new
-  buttons, image attach.
+  buttons, image attach. Tool-approval prompts are out of scope (answered in Pi's own
+  UI/terminal).
 - Reconnect + history substitution; multi-device (two browsers) sanity check.
 - **Exit criterion:** daily-drivable from the phone on LAN/tailnet.
 
-### Phase 4 — Hardening & approvals (2–3 days)
+### Phase 4 — Hardening (2–3 days)
 
 - E2EE: per-session X25519 agreement brokered by the relay after login (bridge pubkey
   delivered to authenticated clients), ChaCha20-Poly1305 sealed `ct`; relay stays a dumb
   router for payloads; document trust model (relay vouches for key exchange).
-- Tool approval from phone (`tool_call` gate + `ui_request/ui_response`), deny-by-default
-  on timeout.
-- Notifications on turn completion (web push); rate limits + max frame sizes on relay;
-  audit log of pairing/auth events.
+- Notifications on turn completion (web push); max frame sizes on relay; **rate limiting
+  on login only** (brute-force protection — no general request rate limits);
+  audit log of auth events.
+- Explicitly out of scope: tool approval from phone, general relay rate limiting.
 
 ### Phase 5 — Distribution & polish (ongoing)
 
@@ -165,9 +171,9 @@ Transport: JSON lines over WebSocket. Frames:
 
 ## 5. Open questions
 
-- [ ] License: MIT vs Apache-2.0
-- [ ] Repo layout: bridge (TS) inside this repo (polyglot) or separate repo?
-      (Recommendation: monorepo, `bridge/` excluded from cargo workspace)
+- [x] ~~License~~ — **decided: MIT** (owner).
+- [x] ~~Repo layout~~ — **decided: monorepo**; `bridge/` (TS) lives in this repo,
+      excluded from the cargo workspace (owner).
 - [x] ~~Client language~~ — **decided: Leptos** (Rust→WASM) for the web client.
 - [x] **Android app framework — decided: Dioxus 0.7 mobile** (owner, 2026-11-30).
       Rationale: only option where the UI is 100% Rust (never touch HTML/JS/Kotlin);
@@ -179,8 +185,10 @@ Transport: JSON lines over WebSocket. Frames:
       [`docs/dioxus-rendering-research.md`](docs/dioxus-rendering-research.md).
       Flutter-in-Rust ruled out (no shippable path in 2026; `dioxus-native` custom
       renderer doesn't build for Android yet — revisit later).
-- [ ] **Android phase timing**: Dioxus app comes after the web client proves the protocol
-      (phase 5+), unless the owner pulls it forward.
+- [x] ~~Android phase timing~~ — **decided (owner):** web client first; the PWA is
+      easier to test (headless browser automation) and proves the protocol before the
+      Dioxus app (phase 5+).
 - [ ] Single relay for many rooms vs one relay per user (recommendation: many rooms,
       one account token — keeps the router dumb)
-- [ ] Name: `pi-remote-app` is the repo; user-facing product name TBD
+- [x] ~~Name~~ — **decided: PiTether** (owner). `pi-remote-app` stays the repo name;
+      the CLI remains `pir`; bridge package name picked at packaging time (phase 5).

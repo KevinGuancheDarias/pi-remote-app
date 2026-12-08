@@ -1,0 +1,183 @@
+//! Application message vocabulary carried inside the routing envelope's
+//! `ct` payload. This is what the client and bridge actually exchange.
+
+use serde::{Deserialize, Serialize};
+
+/// An image attachment on the wire.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WireImage {
+    /// Standard base64 of the raw image bytes.
+    pub data: String,
+    /// e.g. `image/png`.
+    pub mime: String,
+}
+
+/// One event in a `session_history` replay (full substitution).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HistoryEvent {
+    /// Event kind: `user_message` | `agent_chunk` | `tool_request` |
+    /// `tool_result` | `agent_done` | `error`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// Turn correlation id.
+    pub in_reply_to: Option<String>,
+    /// The inner payload, same shape as live `ct` bodies.
+    pub payload: serde_json::Value,
+}
+
+/// Actions the client can ask the bridge to perform.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum Action {
+    /// Compact the session context.
+    Compact,
+    /// Start a brand-new session.
+    New,
+    /// Switch model: `{ "provider": "...", "model_id": "..." }` params.
+    ModelSet { provider: String, model_id: String },
+    /// Set thinking level.
+    ThinkingSet { level: String },
+    /// Ask for the available model list.
+    ListModels,
+}
+
+/// Client → bridge payloads.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ClientMsg {
+    /// A prompt. `id` correlates the turn via `in_reply_to`.
+    UserMessage {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        images: Option<Vec<WireImage>>,
+    },
+    /// Abort the active run (deny-by-default is Pi's own semantics).
+    Cancel,
+    /// Run a session action.
+    Action(Action),
+}
+
+/// Bridge → client payloads.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AgentMsg {
+    /// Streamed assistant text delta.
+    AgentChunk { delta: String },
+    /// A tool call started (display-only).
+    ToolRequest {
+        tool_call_id: String,
+        tool: String,
+        args: serde_json::Value,
+    },
+    /// A tool call finished (display-only).
+    ToolResult {
+        tool_call_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    /// The turn (or the whole run) finished.
+    AgentDone {
+        #[serde(default)]
+        aborted: bool,
+    },
+    /// Busy state mirror.
+    BusyState {
+        busy: bool,
+        #[serde(default)]
+        queued: u32,
+    },
+    /// Full history substitution (reconnect recovery).
+    SessionHistory {
+        events: Vec<HistoryEvent>,
+        #[serde(default)]
+        truncated: bool,
+    },
+    /// Action succeeded.
+    ActionOk {
+        action: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data: Option<serde_json::Value>,
+    },
+    /// Action failed.
+    ActionError { action: String, message: String },
+    /// Model list response to `Action::ListModels`.
+    ModelsList {
+        models: Vec<WireModel>,
+        current: Option<String>,
+    },
+    /// Error notification.
+    Error { code: String, message: String },
+}
+
+/// A model entry for the picker.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WireModel {
+    pub id: String,
+    pub name: String,
+    pub provider: String,
+    #[serde(default)]
+    pub reasoning: bool,
+    #[serde(default)]
+    pub context_window: Option<u64>,
+}
+
+/// Dispatch a `ct` payload from either direction (bridge parses both).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(untagged)]
+pub enum Inner {
+    Client(ClientMsg),
+    Agent(AgentMsg),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn user_message_roundtrip() {
+        let m = ClientMsg::UserMessage {
+            text: "hi".into(),
+            images: Some(vec![WireImage {
+                data: "AAEC".into(),
+                mime: "image/png".into(),
+            }]),
+        };
+        let json = serde_json::to_string(&m).unwrap();
+        assert!(json.contains("\"type\":\"user_message\""));
+        assert_eq!(serde_json::from_str::<ClientMsg>(&json).unwrap(), m);
+    }
+
+    #[test]
+    fn agent_chunk_roundtrip() {
+        let m = AgentMsg::AgentChunk {
+            delta: "tok".into(),
+        };
+        let json = serde_json::to_string(&m).unwrap();
+        assert_eq!(json, r#"{"type":"agent_chunk","delta":"tok"}"#);
+    }
+
+    #[test]
+    fn action_roundtrip() {
+        let a = Action::ModelSet {
+            provider: "anthropic".into(),
+            model_id: "claude-x".into(),
+        };
+        let json = serde_json::to_string(&a).unwrap();
+        assert_eq!(
+            json,
+            r#"{"action":"model_set","provider":"anthropic","model_id":"claude-x"}"#
+        );
+        assert_eq!(serde_json::from_str::<Action>(&json).unwrap(), a);
+    }
+
+    #[test]
+    fn untagged_inner_dispatch() {
+        let inner: Inner = serde_json::from_str(r#"{"type":"cancel"}"#).unwrap();
+        assert!(matches!(inner, Inner::Client(ClientMsg::Cancel)));
+        let inner: Inner =
+            serde_json::from_str(r#"{"type":"agent_done","aborted":false}"#).unwrap();
+        assert!(matches!(inner, Inner::Agent(AgentMsg::AgentDone { .. })));
+    }
+}

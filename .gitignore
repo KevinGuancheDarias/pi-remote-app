@@ -6,6 +6,12 @@ Cargo.lock.bak
 node_modules/
 bridge/dist/
 
+# wasm / trunk
+client/dist/
+
+# test lab artifacts
+test-lab/.artifacts/
+
 # Env & secrets
 .env
 *.local

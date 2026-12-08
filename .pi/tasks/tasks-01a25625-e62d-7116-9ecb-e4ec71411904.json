@@ -1,0 +1,93 @@
+{
+  "nextId": 9,
+  "tasks": [
+    {
+      "id": "1",
+      "subject": "Phase 0: cargo workspace scaffold + LICENSE + CI",
+      "description": "cargo init workspace, members protocol/relay/pir/client, edition 2024, MIT LICENSE, .gitignore, GitHub Actions CI",
+      "status": "in_progress",
+      "metadata": {},
+      "blocks": [],
+      "blockedBy": [],
+      "createdAt": 1796741759398,
+      "updatedAt": 1796741761872
+    },
+    {
+      "id": "2",
+      "subject": "protocol crate: frames + crypto + tests",
+      "description": "Control frames, routing envelope, message vocabulary, seal/open, argon2, ed25519; unit tests",
+      "status": "pending",
+      "metadata": {},
+      "blocks": [],
+      "blockedBy": [],
+      "createdAt": 1796741759399,
+      "updatedAt": 1796741759399
+    },
+    {
+      "id": "3",
+      "subject": "relay crate: WS router + integration tests",
+      "description": "axum WS router, bridge Ed25519 auth, client login/token, rooms, rate limiting, audit log, frame cap, integration tests",
+      "status": "pending",
+      "metadata": {},
+      "blocks": [],
+      "blockedBy": [],
+      "createdAt": 1796741759399,
+      "updatedAt": 1796741759399
+    },
+    {
+      "id": "4",
+      "subject": "pir CLI: setup/relay/devices + tests",
+      "description": "pir setup, pir relay run, pir devices list/revoke; tests in tempdir",
+      "status": "pending",
+      "metadata": {},
+      "blocks": [],
+      "blockedBy": [],
+      "createdAt": 1796741759399,
+      "updatedAt": 1796741759399
+    },
+    {
+      "id": "5",
+      "subject": "bridge TS Pi extension + node:test",
+      "description": "Zero-dep TS extension: WS connect, handshake, reconnect, event mirroring, actions, steer/queue, images, history replay, E2EE v2; node:test pure-logic modules",
+      "status": "pending",
+      "metadata": {},
+      "blocks": [],
+      "blockedBy": [],
+      "createdAt": 1796741759400,
+      "updatedAt": 1796741759400
+    },
+    {
+      "id": "6",
+      "subject": "client Leptos PWA + logic tests",
+      "description": "Trunk PWA, login, chat streaming UI, markdown+sanitize, tool calls, controls, reconnect/history substitution, notifications; wasm-independent state tests via cargo test",
+      "status": "pending",
+      "metadata": {},
+      "blocks": [],
+      "blockedBy": [],
+      "createdAt": 1796741759400,
+      "updatedAt": 1796741759400
+    },
+    {
+      "id": "7",
+      "subject": "Test lab: mock-llm + Containerfile + Playwright E2E",
+      "description": "Node mock OpenAI-compatible streaming server, podman container running relay+pi+bridge, Playwright suite: login/prompt/stream/tool/cancel/disconnect/reconnect/history",
+      "status": "pending",
+      "metadata": {},
+      "blocks": [],
+      "blockedBy": [],
+      "createdAt": 1796741759400,
+      "updatedAt": 1796741759400
+    },
+    {
+      "id": "8",
+      "subject": "Docs, fmt/clippy clean, conventional commits",
+      "description": "README rewrite, ADR, docs; cargo fmt + clippy -D warnings clean; commit per step",
+      "status": "pending",
+      "metadata": {},
+      "blocks": [],
+      "blockedBy": [],
+      "createdAt": 1796741759400,
+      "updatedAt": 1796741759400
+    }
+  ]
+}
