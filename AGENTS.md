@@ -9,10 +9,15 @@ Full context for AI agents working in this repo. Read this before touching anyth
 phone/browser. Pi runs normally on the user's machine; this project adds:
 
 1. **Bridge** — a TypeScript **Pi extension** that runs *inside* a live Pi session
-   (lives in `bridge/`, own package.json, NOT part of the cargo workspace).
+   (lives in `bridge/`, own package.json, NOT part of the cargo workspace). TypeScript
+   is a hard constraint: Pi loads extensions via jiti in its Node process; there is no
+   Rust path to the in-process extension API (MCP servers can't drive the session loop).
 2. **Relay** — a Rust WebSocket router (this repo's main artifact; crates under the
    cargo workspace, e.g. `relay/`). Auth + routing only, no business logic.
-3. **Client** — installable PWA/web app first; native mobile only if the PWA hits a wall.
+3. **CLI** — Rust binaries in this repo for all user-facing tooling: setup/pairing
+   wizard (QR generation), relay control, tunnel, service install.
+4. **Client** — installable PWA/web app first; native mobile only if the PWA hits a wall.
+   Language (TS vs Rust→WASM) is an open decision — see `IMPLEMENTATION_PLAN.md` §5.
 
 The core architectural insight (validated by reverse-engineering remote-pi v0.7.0):
 **do not reimplement an agent-session client** — the bridge drives Pi purely through the
@@ -84,6 +89,10 @@ if ever needed, is just `pi --mode rpc` with the same extension loaded inside.
 ## Repo conventions
 
 - Default branch: **`master`**.
+- **Language policy: Rust for everything possible.** Relay, CLI tools, shared protocol
+  types are Rust. The bridge is TS by hard constraint (Pi extension loader is Node/jiti)
+  — keep it minimal: pairing/config handoff and the event mirror, nothing else. Client
+  language (TS vs Rust→WASM via Leptos/Yew/Dioxus) is an open decision, don't assume TS.
 - Rust: edition 2024, `cargo fmt` + `cargo clippy -D warnings` clean before commit.
   (Phase 0 — `cargo init`, CI, license file — not yet done; if starting it, follow
   IMPLEMENTATION_PLAN.md §3 Phase 0.)

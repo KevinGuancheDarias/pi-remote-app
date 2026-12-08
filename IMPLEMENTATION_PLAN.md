@@ -32,13 +32,21 @@ hosting, app-store distribution, E2EE across multiple devices/owners (single own
                         ├──►  relay (Rust, this repo)  ◄──wss── Pi bridge (TS extension, inside pi)
  2nd device   ──wss──┘         auth + route only,                sendUserMessage / event mirroring
                                zero message parsing (v2: E2EE)
+                    ▲
+        pir CLI (Rust) ── pairing QR, relay control, tunnel, service install
 ```
+
+**Language policy: Rust for everything possible.** Relay, CLI, and shared protocol
+ types are Rust. The bridge is TypeScript by hard constraint (Pi's extension loader is
+ Node/jiti; MCP servers cannot drive the session loop) — keep it a minimal pipe.
 
 - **Bridge** = a Pi extension package (distributed via `pi install npm:...` or git).
   Runs inside the live session; never creates its own AgentSession (validated by the
   remote-pi investigation — that is the whole trick).
 - **Relay** = single-purpose WS router: accepts two classes of client (bridge, phone),
   authenticates each once, routes framed messages between them by room. No business logic.
+- **CLI (`pir`)** = Rust binary: `pir setup` (config + QR pairing), `pir relay` (run/install
+  the relay as a service), `pir tunnel`. All operational tooling lives here, not in the bridge.
 - **Client** = PWA/web first (installable, push via web push later). Native app only if
   the PWA hits a real wall (background notifications quality).
 
@@ -82,7 +90,8 @@ Transport: JSON lines over WebSocket. Frames:
 
 ### Phase 0 — Scaffolding (½ day)
 
-- `cargo init` workspace: crates `relay` (binary), later `protocol` (shared types),
+- `cargo init` workspace: crates `relay` (binary), `pir` (CLI binary),
+  `protocol` (shared types: frames, envelope, crypto helpers, reused by relay+CLI),
   `bridge` stays TS outside the workspace (documented).
 - Choose license (recommend MIT to match the ecosystem; Apache-2.0 if patent grant wanted).
 - CI: fmt, clippy, test on GitHub Actions. rustfmt + cargo-deny.
@@ -96,11 +105,12 @@ Transport: JSON lines over WebSocket. Frames:
 - Integration test: fake bridge + fake client talk through it.
 - **Exit criterion:** two processes on separate machines hold a conversation via the relay.
 
-### Phase 2 — Bridge MVP (2–3 days)
+### Phase 2 — Bridge MVP + CLI pairing (2–3 days)
 
-- TS extension in `bridge/` (own subfolder, its own package.json; pi package manifest).
-- Pairing command + QR; relay connect with auth + reconnect; prompt intake (steer +
-  queue-drain); event mirroring; `session_sync` buffer.
+- `pir` CLI (Rust): setup wizard, QR generation/display, relay start/install.
+- TS extension in `bridge/` (own subfolder, its own package.json; pi package manifest)
+  kept minimal: pairing handoff from `pir`, relay connect with auth + reconnect, prompt
+  intake (steer + queue-drain), event mirroring, `session_sync` buffer.
 - Manual test with the phase-1 relay using a throwaway web client (wscat or a 50-line
   HTML page).
 - **Exit criterion:** send a prompt from the browser client, watch the real session
@@ -143,6 +153,10 @@ Transport: JSON lines over WebSocket. Frames:
 - [ ] License: MIT vs Apache-2.0
 - [ ] Repo layout: bridge (TS) inside this repo (polyglot) or separate repo?
       (Recommendation: monorepo, `bridge/` excluded from cargo workspace)
+- [ ] Client language: TypeScript vs Rust→WASM (Leptos/Yew/Dioxus)? Per the Rust-everywhere
+      policy WASM is the default candidate, but decide in phase 3 with a spike: weigh
+      iteration speed, bundle size, web-push support. Either way the client is disposable
+      relative to the protocol — don't over-invest.
 - [ ] Single relay for many rooms vs one relay per user (recommendation: many rooms,
       one account token — keeps the router dumb)
 - [ ] Name: `pi-remote-app` is the repo; user-facing product name TBD

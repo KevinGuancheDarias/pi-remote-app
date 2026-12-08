@@ -12,9 +12,10 @@ This project adds three pieces so you can follow and drive your sessions from a 
 
 | Piece | Tech | Role |
 |---|---|---|
-| **Bridge** | TypeScript (Pi extension) | Runs *inside* a live Pi session. Mirrors output/tool activity to the relay; turns incoming phone prompts into agent turns via the Pi extension API. |
+| **Bridge** | TypeScript (Pi extension) | Runs *inside* a live Pi session. Mirrors output/tool activity to the relay; turns incoming phone prompts into agent turns via the Pi extension API. The only TS component — Pi extensions must be JS/TS (loaded by jiti in Node). |
 | **Relay** | Rust (this repo) | Thin WebSocket router: authenticates the bridge and clients, routes messages, nothing more. Self-hosted; you control the trust boundary. |
-| **Client** | Web app first, mobile later | Chat UI with streaming output, tool-call visibility, and session actions (compact, new session, model/thinking switch). |
+| **CLI** | Rust (this repo) | Setup wizard, QR pairing, relay control/tunnel, service install — all user-facing tooling is Rust. The bridge stays a thin pipe into it. |
+| **Client** | Web app (PWA) | Chat UI with streaming output, tool-call visibility, and session actions (compact, new session, model/thinking switch). Language decision (TS vs Rust→WASM) deferred — see plan. |
 
 ## Why not just use remote-pi?
 
@@ -38,6 +39,11 @@ sees plaintext) and no phone-side tool approval. We take the proven design ideas
 In: phone → Pi remote control, self-hosted relay, session actions, notifications.
 Out (for now): agent mesh (multi-Pi messaging), daemon fleet / cron supervision,
 multi-machine roaming beyond the relay.
+
+**Language policy: Rust for everything possible.** Relay, CLI, protocol types, and
+server-side tooling are Rust. The bridge is TypeScript by hard constraint (Pi's
+extension loader is Node/jiti); keep it minimal and stateless where possible.
+The web client's language (TS vs Rust→WASM) is an open decision, not a default.
 
 ## License
 
