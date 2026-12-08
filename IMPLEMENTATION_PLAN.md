@@ -156,10 +156,13 @@ Transport: JSON lines over WebSocket. Frames:
 - [ ] Repo layout: bridge (TS) inside this repo (polyglot) or separate repo?
       (Recommendation: monorepo, `bridge/` excluded from cargo workspace)
 - [x] ~~Client language~~ — **decided: Leptos** (Rust→WASM) for the web client.
-- [ ] **Android app framework**: research in flight on the 2026 Rust-native Android
-      landscape (iced/slint/makepad maturity, Tauri Mobile v2, Dioxus mobile, Rust-core +
-      Kotlin shell). Requirements: streaming chat UI, background WS + notifications, QR
-      scanning. Decide once the research note lands in `docs/`.
+- [ ] **Android app framework**: research done — see [`docs/android-framework-research.md`](docs/android-framework-research.md).
+      Ranking for this app: **Tauri Mobile v2** (official notification + barcode/QR plugins,
+      very active, but UI is HTML/JS — Leptos client only reusable via an off-paths WebView
+      experiment) → **Dioxus 0.7 mobile** (best pure-Rust option, Play-Store-proven app
+      exists, but notifications/camera are hand-rolled and no Leptos reuse) → Kotlin shell
+      + Rust core (most robust, but it's a Kotlin UI project). iced: no Android. Slint:
+      everything DIY. **Awaiting owner decision: pragmatism (Tauri) vs 100% Rust (Dioxus).**
 - [ ] Single relay for many rooms vs one relay per user (recommendation: many rooms,
       one account token — keeps the router dumb)
 - [ ] Name: `pi-remote-app` is the repo; user-facing product name TBD
