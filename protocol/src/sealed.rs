@@ -96,7 +96,7 @@ fn decode_pubkey(b64: &str) -> Result<PublicKey> {
 }
 
 /// A derived shared secret for one client connection.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct SharedKey([u8; 32]);
 
 impl SharedKey {

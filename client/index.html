@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>PiTether</title>
+    <meta name="theme-color" content="#101418" />
+    <meta name="description" content="Remote-control your Pi coding agent" />
+    <link data-trunk rel="copy-file" href="public/manifest.webmanifest" />
+    <link data-trunk rel="copy-file" href="public/sw.js" />
+    <link data-trunk rel="copy-file" href="public/icon.svg" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link data-trunk rel="rust" data-wasm-opt="z" />
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #101418;
+        --panel: #1a2027;
+        --panel-2: #222a33;
+        --text: #e6e9ec;
+        --muted: #8b98a5;
+        --accent: #4f8cff;
+        --ok: #3fb950;
+        --warn: #d29922;
+        --err: #f85149;
+        --user: #14304f;
+      }
+      * { box-sizing: border-box; }
+      html, body { height: 100%; }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--text);
+        font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+      }
+      .app { display: flex; flex-direction: column; height: 100dvh; }
+      .statusbar {
+        display: flex; align-items: center; gap: 10px;
+        padding: 8px 12px; background: var(--panel);
+        border-bottom: 1px solid #000;
+      }
+      .brand { font-weight: 700; letter-spacing: 0.4px; }
+      .dot { font-size: 12px; color: var(--muted); }
+      .dot::before { content: "● "; }
+      .dot.ok { color: var(--ok); }
+      .dot.wait { color: var(--warn); }
+      .dot.down { color: var(--err); }
+      .badge {
+        margin-left: auto; font-size: 11px; padding: 2px 8px;
+        border-radius: 10px; background: var(--panel-2); color: var(--muted);
+      }
+      .badge.sealed { color: var(--ok); }
+      .errorbar {
+        background: #4d1f1c; color: var(--text);
+        padding: 8px 12px; cursor: pointer; font-size: 13px;
+      }
+
+      .login { max-width: 420px; margin: 12vh auto; padding: 0 16px; }
+      .login form { display: flex; flex-direction: column; gap: 12px; }
+      .login label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--muted); }
+      .login input, .composer textarea {
+        background: var(--panel); color: var(--text);
+        border: 1px solid #30363d; border-radius: 8px; padding: 10px;
+        font: inherit;
+      }
+      .login button, .composer button {
+        background: var(--accent); color: #fff; border: 0;
+        border-radius: 8px; padding: 10px 14px; font: inherit; cursor: pointer;
+      }
+      .hint { color: var(--muted); font-size: 12px; }
+
+      .chat { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+      .controls {
+        display: flex; gap: 6px; padding: 8px 12px;
+        background: var(--panel); border-bottom: 1px solid #000;
+        overflow-x: auto;
+      }
+      .controls select, .controls button {
+        background: var(--panel-2); color: var(--text);
+        border: 1px solid #30363d; border-radius: 8px; padding: 6px 10px;
+        font: inherit; font-size: 13px; cursor: pointer; white-space: nowrap;
+      }
+      .controls button.cancel { background: #4d1f1c; border-color: var(--err); }
+
+      .turns { flex: 1; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 16px; }
+      .turn { display: flex; flex-direction: column; gap: 8px; }
+      .msg { border-radius: 10px; padding: 8px 12px; max-width: 100%; overflow-x: auto; }
+      .msg.user { background: var(--user); align-self: flex-end; max-width: 85%; }
+      .msg.user p { margin: 0; white-space: pre-wrap; }
+      .msg.assistant p { margin: 0.4em 0; }
+      .msg.assistant pre {
+        background: var(--bg); padding: 8px; border-radius: 6px;
+        overflow-x: auto;
+      }
+      .msg.assistant code { font-size: 13px; }
+      .msg.assistant table { border-collapse: collapse; }
+      .msg.assistant td, .msg.assistant th { border: 1px solid #30363d; padding: 4px 8px; }
+
+      .tool {
+        background: var(--panel); border: 1px solid #30363d;
+        border-radius: 8px; padding: 6px 10px; font-size: 13px;
+      }
+      .tool summary { cursor: pointer; }
+      .tool-status { font-size: 11px; padding: 1px 6px; border-radius: 8px; margin-right: 6px; }
+      .tool-status.running { background: #3a2d12; color: var(--warn); }
+      .tool-status.done { background: #12261e; color: var(--ok); }
+      .tool-status.error { background: #4d1f1c; color: var(--err); }
+      .tool pre { margin: 8px 0 0; white-space: pre-wrap; word-break: break-word; font-size: 12px; }
+      .tool .args { color: var(--muted); }
+      .tool .result { background: var(--bg); padding: 6px; border-radius: 6px; }
+      .tool .result.error { color: var(--err); }
+      .tool .diff .add { color: var(--ok); display: block; background: #12261e; }
+      .tool .diff .del { color: var(--err); display: block; background: #331c1e; }
+      .tool .diff .ctx { color: var(--muted); display: block; }
+
+      .busybar { padding: 4px 12px; color: var(--muted); font-size: 13px; display: flex; gap: 8px; align-items: center; }
+      .spinner {
+        width: 12px; height: 12px; border-radius: 50%;
+        border: 2px solid var(--muted); border-top-color: transparent;
+        animation: spin 0.8s linear infinite; display: inline-block;
+      }
+      @keyframes spin { to { transform: rotate(360deg); } }
+
+      .composer {
+        display: flex; flex-direction: column; gap: 6px;
+        padding: 8px 12px calc(8px + env(safe-area-inset-bottom));
+        background: var(--panel); border-top: 1px solid #000;
+      }
+      .attach-row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+      .attach-btn { cursor: pointer; font-size: 18px; }
+      .chip {
+        display: inline-flex; align-items: center; gap: 6px;
+        background: var(--panel-2); border-radius: 8px; padding: 2px 8px; font-size: 12px;
+      }
+      .chip img { height: 28px; border-radius: 4px; }
+      .chip button { background: none; border: 0; color: var(--muted); cursor: pointer; padding: 0 2px; }
+    </style>
+  </head>
+  <body>
+    <script>
+      if ("serviceWorker" in navigator) {
+        window.addEventListener("load", () => {
+          navigator.serviceWorker.register("/sw.js").catch(() => {});
+        });
+      }
+    </script>
+  </body>
+</html>

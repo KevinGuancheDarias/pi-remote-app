@@ -15,16 +15,11 @@ path = "src/lib.rs"
 name = "pitether-client"
 path = "src/main.rs"
 
+# Pure logic (state machine, rendering) — compiles and tests on native.
 [dependencies]
 pitether-protocol = { version = "0.1.0", path = "../protocol", default-features = false, features = ["aead"] }
 serde.workspace = true
 serde_json.workspace = true
-uuid = { version = "1", features = ["v4", "js"] }
-wasm-bindgen = "0.2"
-wasm-bindgen-futures = "0.4"
-js-sys = "0.3"
-gloo-timers = { version = "0.3", features = ["futures"] }
-url = "2"
 
 # markdown rendering + sanitization
 pulldown-cmark = "0.13"
@@ -32,9 +27,19 @@ ammonia = "4"
 # diff view for edit tools
 similar = "2"
 
+# Browser UI (WASM only)
+[target.'cfg(target_arch = "wasm32")'.dependencies]
 leptos = { version = "0.8", features = ["csr"] }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+gloo-timers = { version = "0.3", features = ["futures"] }
+uuid = { version = "1", features = ["v4", "js"] }
+url = "2"
+# Makes getrandom's OsRng work on wasm32-unknown-unknown (sealed-box salts).
+getrandom = { version = "0.2", features = ["js"] }
 
-[dependencies.web-sys]
+[target.'cfg(target_arch = "wasm32")'.dependencies.web-sys]
 version = "0.3"
 features = [
   "WebSocket",
@@ -59,6 +64,19 @@ features = [
   "Url",
   "Performance",
   "DomException",
+  "HtmlFormElement",
+  "FormData",
+  "Event",
+  "ProgressEvent",
+  "HtmlSelectElement",
+  "HtmlOptionElement",
+  "Navigator",
+  "ServiceWorkerContainer",
+  "ServiceWorkerRegistration",
+  "Request",
+  "RequestCache",
+  "RequestMode",
+  "Cache",
 ]
 
 [dev-dependencies]

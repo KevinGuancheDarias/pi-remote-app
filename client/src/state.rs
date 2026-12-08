@@ -1,0 +1,1017 @@
+//! Pure client state machine: connection/auth state, turn model, E2EE
+//! session, and the frame handlers that turn wire frames into state
+//! transitions plus outbound effects. No I/O — fully unit-testable on
+//! native; the WASM app drives this from the WebSocket callbacks.
+
+use pitether_protocol::frames::{Body, Control, To};
+use pitether_protocol::messages::{AgentMsg, ClientMsg, HistoryEvent, WireImage, WireModel};
+use pitether_protocol::sealed::{EphemeralKeyPair, SharedKey, seal};
+use pitether_protocol::{Frame, Result as ProtoResult};
+use serde_json::{Value, json};
+
+/// Connection lifecycle as seen by the UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConnStatus {
+    #[default]
+    Disconnected,
+    Connecting,
+    Connected,
+}
+
+/// Credentials + room info once the relay accepted us.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthInfo {
+    pub token: String,
+    pub user: String,
+    pub device_id: String,
+    pub room: String,
+}
+
+/// One tool call inside a turn (display-only).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolCall {
+    pub id: String,
+    pub tool: String,
+    pub args: Value,
+    pub result: Option<String>,
+    pub error: Option<String>,
+    pub done: bool,
+}
+
+impl ToolCall {
+    pub fn is_complete(&self) -> bool {
+        self.done
+    }
+}
+
+/// One user prompt + everything the agent produced for it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Turn {
+    pub id: String,
+    pub user_text: String,
+    pub images: Vec<WireImage>,
+    pub assistant: String,
+    pub tool_calls: Vec<ToolCall>,
+    pub done: bool,
+    pub aborted: bool,
+}
+
+/// The full chat/session state.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Session {
+    pub status: ConnStatus,
+    pub auth: Option<AuthInfo>,
+    pub turns: Vec<Turn>,
+    pub busy: bool,
+    pub queued: u32,
+    pub models: Vec<WireModel>,
+    pub current_model: Option<String>,
+    pub thinking_level: Option<String>,
+    /// True once this connection's key exchange completed (outbound sealed).
+    pub sealed: bool,
+    pub last_error: Option<String>,
+    /// Monotonic counter used to synthesize turn ids when the wire gives
+    /// us none (deterministic — no RNG — so tests stay reproducible).
+    pub id_seq: u64,
+}
+
+/// E2EE session state for the current connection.
+#[derive(Debug, Clone, Default)]
+pub struct E2eeState {
+    shared: Option<SharedKey>,
+    /// True between sending `client_key` and receiving `key_exchange_ok`.
+    pub awaiting_ok: bool,
+}
+
+/// Things the app layer must do (send a frame, notify, persist...).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Effect {
+    /// A fully-encoded wire frame to send over the socket.
+    SendFrame(String),
+    /// The turn finished — notify if the tab is hidden.
+    NotifyDone { aborted: bool },
+    /// Save these credentials for reconnects.
+    PersistAuth(AuthInfo),
+    /// Drop saved credentials (auth rejected).
+    ClearAuth,
+}
+
+/// Reconnect backoff schedule (seconds), capped at the last entry.
+pub const BACKOFF_SECS: [u64; 5] = [1, 2, 5, 10, 30];
+
+/// Backoff delay for reconnect attempt number `attempt` (0-based).
+pub fn backoff_delay(attempt: u32) -> std::time::Duration {
+    let secs = BACKOFF_SECS
+        .get(attempt as usize)
+        .copied()
+        .unwrap_or_else(|| BACKOFF_SECS[BACKOFF_SECS.len() - 1]);
+    std::time::Duration::from_secs(secs)
+}
+
+impl Session {
+    pub fn new_id(&mut self) -> String {
+        self.id_seq += 1;
+        format!("c{}", self.id_seq)
+    }
+
+    /// The turn streamed events belong to: matched by correlation id, else
+    /// the most recent unfinished turn, else a fresh one.
+    fn turn_for(&mut self, in_reply_to: Option<&str>) -> &mut Turn {
+        if let Some(id) = in_reply_to
+            && let Some(pos) = self.turns.iter().position(|t| t.id == id)
+        {
+            return &mut self.turns[pos];
+        }
+        if let Some(pos) = self.turns.iter().rposition(|t| !t.done) {
+            return &mut self.turns[pos];
+        }
+        let id = self.new_id();
+        self.turns.push(Turn {
+            id,
+            user_text: String::new(),
+            images: Vec::new(),
+            assistant: String::new(),
+            tool_calls: Vec::new(),
+            done: false,
+            aborted: false,
+        });
+        let last = self.turns.len() - 1;
+        &mut self.turns[last]
+    }
+}
+
+impl E2eeState {
+    pub fn is_active(&self) -> bool {
+        self.shared.is_some()
+    }
+
+    /// Start a sealed session: generate the ephemeral keypair, derive the
+    /// shared secret from the bridge's (relay-vouched) pubkey, and return
+    /// the encoded `client_key` control frame to send.
+    pub fn begin(&mut self, bridge_pub_b64: &str) -> ProtoResult<String> {
+        let pair = EphemeralKeyPair::generate();
+        let pubkey = pair.public_b64();
+        self.shared = Some(pair.exchange(bridge_pub_b64)?);
+        self.awaiting_ok = true;
+        let frame = Frame::control(&Control::ClientKey {
+            client: String::new(), // relay fills the real client id
+            pubkey,
+        })?;
+        pitether_protocol::encode_frame(&frame)
+    }
+
+    /// Seal an outbound `ct` payload, if a shared secret exists.
+    pub fn seal_ct(&self, ct: &Value) -> ProtoResult<Value> {
+        match &self.shared {
+            Some(key) => {
+                let plain = serde_json::to_vec(ct)?;
+                Ok(Value::String(seal(key, &plain)?))
+            }
+            None => Ok(ct.clone()),
+        }
+    }
+
+    /// Open an inbound sealed `ct`, if we hold a shared secret.
+    pub fn open_ct(&self, ct: &Value) -> ProtoResult<Value> {
+        if let Value::String(boxed) = ct {
+            let key = self
+                .shared
+                .as_ref()
+                .ok_or_else(|| pitether_protocol::Error::Crypto("sealed frame, no key".into()))?;
+            let plain = pitether_protocol::sealed::open(key, boxed)?;
+            return Ok(serde_json::from_slice(&plain)?);
+        }
+        Ok(ct.clone())
+    }
+}
+
+/// The client driver: session + E2EE + reconnect bookkeeping.
+#[derive(Debug, Default)]
+pub struct Driver {
+    pub session: Session,
+    pub e2ee: E2eeState,
+    /// Consecutive failed connects (resets on auth_ok).
+    pub attempts: u32,
+}
+
+impl Driver {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn next_backoff(&self) -> std::time::Duration {
+        backoff_delay(self.attempts)
+    }
+
+    pub fn on_connected(&mut self) {
+        self.attempts = 0;
+        self.session.status = ConnStatus::Connected;
+    }
+
+    /// A fresh socket means a fresh bridge session: drop the old key
+    /// exchange state and re-seed the model picker.
+    pub fn on_new_socket(&mut self) {
+        self.e2ee = E2eeState::default();
+        self.session.sealed = false;
+    }
+
+    pub fn on_disconnected(&mut self) {
+        self.session.status = ConnStatus::Disconnected;
+        self.attempts = self.attempts.saturating_add(1);
+    }
+
+    /// Build the `login` control frame.
+    pub fn login_frame(&self, user: &str, password: &str, device_id: &str) -> ProtoResult<String> {
+        let frame = Frame::control(&Control::Login {
+            user: user.to_string(),
+            password: password.to_string(),
+            device_id: device_id.to_string(),
+            version: pitether_protocol::PROTOCOL_V2,
+        })?;
+        pitether_protocol::encode_frame(&frame)
+    }
+
+    /// Build the `auth_token` control frame (reconnect with saved token).
+    pub fn resume_frame(&self, token: &str, device_id: &str) -> ProtoResult<String> {
+        let frame = Frame::control(&Control::AuthToken {
+            token: token.to_string(),
+            device_id: device_id.to_string(),
+            version: pitether_protocol::PROTOCOL_V2,
+        })?;
+        pitether_protocol::encode_frame(&frame)
+    }
+
+    /// Encode + seal (when sealed) a routed message to the bridge,
+    /// wrapping `ct` in the routing envelope.
+    fn send_to_bridge(&mut self, ct: &Value, in_reply_to: Option<&str>) -> ProtoResult<String> {
+        let sealed = self.e2ee.seal_ct(ct)?;
+        let body = Body {
+            to: To::Bridge,
+            from: None,
+            id: self.session.new_id(),
+            in_reply_to: in_reply_to.map(str::to_string),
+            ct: sealed,
+        };
+        let frame = Frame::msg(&body)?;
+        pitether_protocol::encode_frame(&frame)
+    }
+
+    /// Compose a user prompt: records the turn, sends the frame.
+    pub fn send_user_message(
+        &mut self,
+        text: &str,
+        images: Vec<WireImage>,
+    ) -> ProtoResult<Option<String>> {
+        if text.is_empty() && images.is_empty() {
+            return Ok(None);
+        }
+        let id = self.session.new_id();
+        let turn_id = id.clone();
+        self.session.turns.push(Turn {
+            id: turn_id,
+            user_text: text.to_string(),
+            images: images.clone(),
+            assistant: String::new(),
+            tool_calls: Vec::new(),
+            done: false,
+            aborted: false,
+        });
+        let ct = serde_json::to_value(ClientMsg::UserMessage {
+            text: text.to_string(),
+            images: if images.is_empty() {
+                None
+            } else {
+                Some(images)
+            },
+        })?;
+        Ok(Some(self.send_to_bridge(&ct, Some(&id))?))
+    }
+
+    pub fn send_cancel(&mut self) -> ProtoResult<Option<String>> {
+        let ct = serde_json::to_value(ClientMsg::Cancel)?;
+        Ok(Some(self.send_to_bridge(&ct, None)?))
+    }
+
+    pub fn send_action(
+        &mut self,
+        action: pitether_protocol::messages::Action,
+    ) -> ProtoResult<Option<String>> {
+        let ct = serde_json::to_value(ClientMsg::Action(action))?;
+        Ok(Some(self.send_to_bridge(&ct, None)?))
+    }
+
+    /// Feed one raw WebSocket text message into the state machine.
+    pub fn handle_text(&mut self, raw: &str) -> Vec<Effect> {
+        let frame = match pitether_protocol::decode_frame(raw) {
+            Ok(f) => f,
+            Err(e) => {
+                self.session.last_error = Some(format!("bad frame: {e}"));
+                return Vec::new();
+            }
+        };
+        match frame.r#type.as_str() {
+            "control" => match frame.as_control() {
+                Ok(control) => self.handle_control(&control),
+                Err(e) => {
+                    self.session.last_error = Some(format!("bad control: {e}"));
+                    Vec::new()
+                }
+            },
+            "msg" => match frame.as_msg() {
+                Ok(body) => self.handle_body(&body),
+                Err(e) => {
+                    self.session.last_error = Some(format!("bad msg: {e}"));
+                    Vec::new()
+                }
+            },
+            other => {
+                self.session.last_error = Some(format!("unknown frame type {other}"));
+                Vec::new()
+            }
+        }
+    }
+
+    fn handle_control(&mut self, control: &Control) -> Vec<Effect> {
+        match control {
+            Control::Token {
+                token,
+                user,
+                device_id,
+                room,
+                bridge_x25519,
+                ..
+            } => {
+                let auth = AuthInfo {
+                    token: token.clone(),
+                    user: user.clone(),
+                    device_id: device_id.clone(),
+                    room: room.clone(),
+                };
+                self.session.auth = Some(auth.clone());
+                let mut effects = vec![Effect::PersistAuth(auth)];
+                if let Some(pubkey) = bridge_x25519 {
+                    effects.extend(self.begin_e2ee(pubkey));
+                }
+                effects
+            }
+            Control::AuthOk {
+                user,
+                bridge_x25519,
+                ..
+            } => {
+                if let (Some(auth), Some(pubkey)) = (self.session.auth.clone(), bridge_x25519) {
+                    let _ = user;
+                    self.begin_e2ee(pubkey)
+                        .into_iter()
+                        .chain(std::iter::once(Effect::PersistAuth(auth)))
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            }
+            Control::Error { code, message } => {
+                self.session.last_error = Some(format!("{code}: {message}"));
+                if code == "auth_failed" || code == "rate_limited" {
+                    vec![Effect::ClearAuth]
+                } else {
+                    Vec::new()
+                }
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn begin_e2ee(&mut self, bridge_pub: &str) -> Vec<Effect> {
+        match self.e2ee.begin(bridge_pub) {
+            Ok(frame) => vec![Effect::SendFrame(frame)],
+            Err(e) => {
+                self.session.last_error = Some(format!("key exchange failed: {e}"));
+                Vec::new()
+            }
+        }
+    }
+
+    fn handle_body(&mut self, body: &Body) -> Vec<Effect> {
+        let ct = match self.e2ee.open_ct(&body.ct) {
+            Ok(v) => v,
+            Err(e) => {
+                self.session.last_error = Some(format!("undecryptable frame: {e}"));
+                return Vec::new();
+            }
+        };
+        let msg: AgentMsg = match serde_json::from_value(ct) {
+            Ok(m) => m,
+            Err(e) => {
+                self.session.last_error = Some(format!("unknown message: {e}"));
+                return Vec::new();
+            }
+        };
+        self.apply_agent_msg(msg, body.in_reply_to.as_deref())
+    }
+
+    fn apply_agent_msg(&mut self, msg: AgentMsg, in_reply_to: Option<&str>) -> Vec<Effect> {
+        match msg {
+            AgentMsg::AgentChunk { delta } => {
+                self.session
+                    .turn_for(in_reply_to)
+                    .assistant
+                    .push_str(&delta);
+                Vec::new()
+            }
+            AgentMsg::ToolRequest {
+                tool_call_id,
+                tool,
+                args,
+            } => {
+                let turn = self.session.turn_for(in_reply_to);
+                turn.tool_calls.push(ToolCall {
+                    id: tool_call_id,
+                    tool,
+                    args,
+                    result: None,
+                    error: None,
+                    done: false,
+                });
+                Vec::new()
+            }
+            AgentMsg::ToolResult {
+                tool_call_id,
+                result,
+                error,
+            } => {
+                let turn = self.session.turn_for(in_reply_to);
+                if let Some(tc) = turn
+                    .tool_calls
+                    .iter_mut()
+                    .rev()
+                    .find(|tc| tc.id == tool_call_id && !tc.done)
+                {
+                    tc.result = result;
+                    tc.error = error;
+                    tc.done = true;
+                }
+                Vec::new()
+            }
+            AgentMsg::AgentDone { aborted } => {
+                if let Some(turn) = self.session.turns.iter_mut().rev().find(|t| !t.done) {
+                    turn.done = true;
+                    turn.aborted = aborted;
+                }
+                self.session.busy = false;
+                vec![Effect::NotifyDone { aborted }]
+            }
+            AgentMsg::BusyState { busy, queued } => {
+                self.session.busy = busy;
+                self.session.queued = queued;
+                Vec::new()
+            }
+            AgentMsg::SessionHistory { events, .. } => {
+                apply_history(&mut self.session, &events);
+                Vec::new()
+            }
+            AgentMsg::ModelsList { models, current } => {
+                self.session.models = models;
+                self.session.current_model = current;
+                Vec::new()
+            }
+            AgentMsg::ActionOk { action, data } => {
+                if action == "thinking_set" {
+                    self.session.thinking_level = data
+                        .as_ref()
+                        .and_then(|d| d.get("level"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                }
+                Vec::new()
+            }
+            AgentMsg::ActionError { message, .. } => {
+                self.session.last_error = Some(message);
+                Vec::new()
+            }
+            AgentMsg::KeyExchangeOk => {
+                self.e2ee.awaiting_ok = false;
+                self.session.sealed = true;
+                Vec::new()
+            }
+            AgentMsg::Error { code, message } => {
+                self.session.last_error = Some(format!("{code}: {message}"));
+                Vec::new()
+            }
+        }
+    }
+}
+
+/// Rebuild the transcript from a `session_history` replay — full
+/// substitution: whatever was there is replaced, exactly.
+pub fn apply_history(session: &mut Session, events: &[HistoryEvent]) {
+    let mut turns: Vec<Turn> = Vec::new();
+    for ev in events {
+        match ev.kind.as_str() {
+            "user_message" => {
+                let text = ev
+                    .payload
+                    .get("data")
+                    .and_then(|d| d.get("text"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                turns.push(Turn {
+                    id: ev.in_reply_to.clone().unwrap_or_default(),
+                    user_text: text,
+                    images: Vec::new(),
+                    assistant: String::new(),
+                    tool_calls: Vec::new(),
+                    done: true,
+                    aborted: false,
+                });
+            }
+            "agent_message" => {
+                let delta = ev
+                    .payload
+                    .get("delta")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if let Some(turn) = turns.last_mut() {
+                    turn.assistant.push_str(delta);
+                }
+            }
+            "tool_result" => {
+                let id = ev.payload.get("tool_call_id").and_then(Value::as_str);
+                let result = ev
+                    .payload
+                    .get("result")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let error = ev
+                    .payload
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                if let (Some(turn), Some(id)) = (turns.last_mut(), id)
+                    && let Some(tc) = turn.tool_calls.iter_mut().rev().find(|tc| tc.id == id)
+                {
+                    tc.result = result;
+                    tc.error = error;
+                    tc.done = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    session.turns = turns;
+}
+
+/// Render assistant markdown to sanitized HTML.
+pub fn render_markdown(md: &str) -> String {
+    use pulldown_cmark::{Options, Parser, html};
+    let mut options = Options::empty();
+    options.insert(Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH);
+    let parser = Parser::new_ext(md, options);
+    let mut raw = String::new();
+    html::push_html(&mut raw, parser);
+    let mut config = ammonia::Builder::new();
+    config.link_rel(Some("noopener noreferrer"));
+    config.clean(&raw).to_string()
+}
+
+/// One line of a unified diff for the edit view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffLine {
+    pub kind: DiffKind,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffKind {
+    Context,
+    Added,
+    Removed,
+}
+
+/// Line diff between old and new text (for edit tool calls).
+pub fn render_diff(old: &str, new: &str) -> Vec<DiffLine> {
+    use similar::{ChangeTag, TextDiff};
+    let diff = TextDiff::from_lines(old, new);
+    let mut out = Vec::new();
+    for change in diff.iter_all_changes() {
+        let kind = match change.tag() {
+            ChangeTag::Equal => DiffKind::Context,
+            ChangeTag::Insert => DiffKind::Added,
+            ChangeTag::Delete => DiffKind::Removed,
+        };
+        out.push(DiffLine {
+            kind,
+            text: change.value().trim_end_matches('\n').to_string(),
+        });
+    }
+    out
+}
+
+/// Extract (old, new) pairs from an edit-tool `args` payload, if present.
+/// Pi's edit tool uses `{ path, edits: [{ oldText, newText }] }`; the write
+/// tool uses `{ path, content }` (rendered as pure additions against empty).
+pub fn diff_pairs_from_args(tool: &str, args: &Value) -> Vec<(String, String)> {
+    if tool == "edit" || tool == "Edit" {
+        args.get("edits")
+            .and_then(Value::as_array)
+            .map(|edits| {
+                edits
+                    .iter()
+                    .filter_map(|e| {
+                        let old = e.get("oldText").and_then(Value::as_str)?;
+                        let new = e.get("newText").and_then(Value::as_str)?;
+                        Some((old.to_string(), new.to_string()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else if (tool == "write" || tool == "Write")
+        && let Some(content) = args.get("content").and_then(Value::as_str)
+    {
+        vec![(String::new(), content.to_string())]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Decoded byte length of a base64 string (no padding games needed for the
+/// client-side cap check).
+pub fn decoded_b64_len(b64: &str) -> usize {
+    let padding = b64.ends_with("==") as usize + b64.ends_with('=') as usize;
+    (b64.len() * 3) / 4 - padding.min(2)
+}
+
+/// Client-side mirror of the bridge's strict image validation: reject early
+/// so the user sees why, instead of a round-trip error.
+pub fn validate_attachment(mime: &str, data_b64: &str) -> std::result::Result<(), String> {
+    if !pitether_protocol::IMAGE_MIME_WHITELIST.contains(&mime) {
+        return Err(format!("unsupported image type: {mime}"));
+    }
+    if data_b64.is_empty() {
+        return Err("empty image data".into());
+    }
+    if data_b64.starts_with("data:") {
+        return Err("image data must be raw base64".into());
+    }
+    if decoded_b64_len(data_b64) > pitether_protocol::MAX_IMAGE_BYTES {
+        return Err(format!(
+            "image exceeds {} bytes",
+            pitether_protocol::MAX_IMAGE_BYTES
+        ));
+    }
+    Ok(())
+}
+
+/// Pretty-print tool args for the collapsible detail view.
+pub fn format_args(args: &Value) -> String {
+    serde_json::to_string_pretty(args).unwrap_or_else(|_| json!(args).to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pitether_protocol::messages::Action;
+    use pitether_protocol::sealed::X25519KeyPair;
+
+    /// Encode a bridge → client msg frame (optionally sealed with the
+    /// "bridge" side of a keypair).
+    fn bridge_frame(
+        id: &str,
+        in_reply_to: Option<&str>,
+        ct: &Value,
+        key: Option<&SharedKey>,
+    ) -> String {
+        let ct_value = match key {
+            Some(k) => Value::String(seal(k, &serde_json::to_vec(ct).unwrap()).unwrap()),
+            None => ct.clone(),
+        };
+        let body = Body {
+            to: To::Client("me".into()),
+            from: Some("bridge".into()),
+            id: id.into(),
+            in_reply_to: in_reply_to.map(Into::into),
+            ct: ct_value,
+        };
+        pitether_protocol::encode_frame(&Frame::msg(&body).unwrap()).unwrap()
+    }
+
+    fn chunk(delta: &str) -> Value {
+        json!({"type": "agent_chunk", "delta": delta})
+    }
+
+    #[test]
+    fn backoff_schedule() {
+        assert_eq!(backoff_delay(0).as_secs(), 1);
+        assert_eq!(backoff_delay(1).as_secs(), 2);
+        assert_eq!(backoff_delay(2).as_secs(), 5);
+        assert_eq!(backoff_delay(3).as_secs(), 10);
+        assert_eq!(backoff_delay(4).as_secs(), 30);
+        assert_eq!(backoff_delay(99).as_secs(), 30);
+    }
+
+    #[test]
+    fn user_message_records_turn_and_encodes_frame() {
+        let mut d = Driver::new();
+        let frame = d.send_user_message("hello", vec![]).unwrap().unwrap();
+        assert_eq!(d.session.turns.len(), 1);
+        assert_eq!(d.session.turns[0].user_text, "hello");
+        let parsed = pitether_protocol::decode_frame(&frame).unwrap();
+        let body = parsed.as_msg().unwrap();
+        assert_eq!(body.to, To::Bridge);
+        assert!(body.ct.get("text").is_some());
+    }
+
+    #[test]
+    fn chunks_attach_by_correlation_then_fallback_to_last_open_turn() {
+        let mut d = Driver::new();
+        let frame = d.send_user_message("q", vec![]).unwrap().unwrap();
+        let turn_id = pitether_protocol::decode_frame(&frame)
+            .unwrap()
+            .as_msg()
+            .unwrap()
+            .id;
+        d.handle_text(&bridge_frame("e1", Some(&turn_id), &chunk("Hel"), None));
+        d.handle_text(&bridge_frame("e2", None, &chunk("lo!"), None));
+        assert_eq!(d.session.turns.len(), 1);
+        assert_eq!(d.session.turns[0].assistant, "Hello!");
+    }
+
+    #[test]
+    fn tool_request_result_pairing() {
+        let mut d = Driver::new();
+        d.handle_text(&bridge_frame(
+            "t1",
+            None,
+            &json!({"type":"tool_request","tool_call_id":"tc1","tool":"bash","args":{"command":"ls"}}),
+            None,
+        ));
+        d.handle_text(&bridge_frame(
+            "t2",
+            None,
+            &json!({"type":"tool_result","tool_call_id":"tc1","result":"file.txt"}),
+            None,
+        ));
+        let turn = &d.session.turns[0];
+        assert_eq!(turn.tool_calls.len(), 1);
+        assert!(turn.tool_calls[0].is_complete());
+        assert_eq!(turn.tool_calls[0].result.as_deref(), Some("file.txt"));
+    }
+
+    #[test]
+    fn agent_done_closes_turn_and_notifies() {
+        let mut d = Driver::new();
+        d.session.busy = true;
+        d.handle_text(&bridge_frame("d0", None, &chunk("working…"), None));
+        let effects = d.handle_text(&bridge_frame(
+            "d1",
+            None,
+            &json!({"type":"agent_done","aborted":false}),
+            None,
+        ));
+        assert_eq!(effects, vec![Effect::NotifyDone { aborted: false }]);
+        assert!(d.session.turns[0].done);
+        assert!(!d.session.busy);
+    }
+
+    #[test]
+    fn busy_state_mirrors() {
+        let mut d = Driver::new();
+        d.handle_text(&bridge_frame(
+            "b1",
+            None,
+            &json!({"type":"busy_state","busy":true,"queued":2}),
+            None,
+        ));
+        assert!(d.session.busy);
+        assert_eq!(d.session.queued, 2);
+    }
+
+    #[test]
+    fn session_history_full_substitution() {
+        let mut d = Driver::new();
+        d.send_user_message("stale", vec![]).unwrap();
+        let events = vec![
+            HistoryEvent {
+                kind: "user_message".into(),
+                in_reply_to: Some("m1".into()),
+                payload: json!({"type":"action_ok","action":"user_echo","data":{"text":"first"}}),
+            },
+            HistoryEvent {
+                kind: "agent_message".into(),
+                in_reply_to: Some("m1".into()),
+                payload: chunk("Hello "),
+            },
+            HistoryEvent {
+                kind: "agent_message".into(),
+                in_reply_to: Some("m1".into()),
+                payload: chunk("there"),
+            },
+            HistoryEvent {
+                kind: "user_message".into(),
+                in_reply_to: Some("m2".into()),
+                payload: json!({"type":"action_ok","action":"user_echo","data":{"text":"second"}}),
+            },
+        ];
+        d.handle_text(&bridge_frame(
+            "h1",
+            None,
+            &json!({"type":"session_history","events":events,"truncated":false}),
+            None,
+        ));
+        assert_eq!(d.session.turns.len(), 2);
+        assert_eq!(d.session.turns[0].user_text, "first");
+        assert_eq!(d.session.turns[0].assistant, "Hello there");
+        assert_eq!(d.session.turns[1].user_text, "second");
+    }
+
+    #[test]
+    fn v2_token_triggers_key_exchange_and_sealing() {
+        let mut d = Driver::new();
+        let bridge = X25519KeyPair::generate();
+
+        // Relay issues a v2 token with the bridge pubkey.
+        let token_frame = Frame::control(&Control::Token {
+            token: "tok".into(),
+            user: "kev".into(),
+            device_id: "dev".into(),
+            room: "default".into(),
+            bridge_x25519: Some(bridge.public_b64()),
+            version: 2,
+        })
+        .unwrap();
+        let effects = d.handle_text(&pitether_protocol::encode_frame(&token_frame).unwrap());
+        assert_eq!(
+            effects[0],
+            Effect::PersistAuth(AuthInfo {
+                token: "tok".into(),
+                user: "kev".into(),
+                device_id: "dev".into(),
+                room: "default".into(),
+            })
+        );
+        let client_key_frame = match &effects[1] {
+            Effect::SendFrame(f) => pitether_protocol::decode_frame(f).unwrap(),
+            other => panic!("expected SendFrame, got {other:?}"),
+        };
+        match client_key_frame.as_control().unwrap() {
+            Control::ClientKey { pubkey, .. } => assert!(!pubkey.is_empty()),
+            other => panic!("wrong control {other:?}"),
+        }
+        assert!(!d.session.sealed);
+
+        // Bridge acks sealed.
+        let shared = bridge
+            .shared_with(&match client_key_frame.as_control().unwrap() {
+                Control::ClientKey { pubkey, .. } => pubkey,
+                _ => unreachable!(),
+            })
+            .unwrap();
+        let ack = bridge_frame(
+            "k1",
+            None,
+            &json!({"type":"key_exchange_ok"}),
+            Some(&shared),
+        );
+        d.handle_text(&ack);
+        assert!(d.session.sealed);
+
+        // Outbound user_message is now sealed; the bridge side can open it.
+        let frame = d.send_user_message("secret", vec![]).unwrap().unwrap();
+        let body = pitether_protocol::decode_frame(&frame)
+            .unwrap()
+            .as_msg()
+            .unwrap();
+        let boxed = body.ct.as_str().expect("ct must be a sealed string");
+        let opened: Value =
+            serde_json::from_slice(&pitether_protocol::sealed::open(&shared, boxed).unwrap())
+                .unwrap();
+        assert_eq!(opened["text"], "secret");
+
+        // Inbound plaintext after sealing still works (bridge may lag),
+        // and inbound sealed works too.
+        d.handle_text(&bridge_frame("a1", None, &chunk("sealed "), Some(&shared)));
+        d.handle_text(&bridge_frame("a2", None, &chunk("reply"), None));
+        assert_eq!(d.session.turns[0].assistant, "sealed reply");
+    }
+
+    #[test]
+    fn v1_token_stays_plaintext() {
+        let mut d = Driver::new();
+        let token_frame = Frame::control(&Control::Token {
+            token: "tok".into(),
+            user: "kev".into(),
+            device_id: "dev".into(),
+            room: "default".into(),
+            bridge_x25519: None,
+            version: 1,
+        })
+        .unwrap();
+        let effects = d.handle_text(&pitether_protocol::encode_frame(&token_frame).unwrap());
+        assert!(!effects.iter().any(|e| matches!(e, Effect::SendFrame(_))));
+        let frame = d.send_user_message("plain", vec![]).unwrap().unwrap();
+        let body = pitether_protocol::decode_frame(&frame)
+            .unwrap()
+            .as_msg()
+            .unwrap();
+        assert!(body.ct.is_object());
+    }
+
+    #[test]
+    fn auth_failed_clears_credentials() {
+        let mut d = Driver::new();
+        let err = Frame::control(&Control::Error {
+            code: "auth_failed".into(),
+            message: "invalid credentials".into(),
+        })
+        .unwrap();
+        let effects = d.handle_text(&pitether_protocol::encode_frame(&err).unwrap());
+        assert_eq!(effects, vec![Effect::ClearAuth]);
+        assert!(
+            d.session
+                .last_error
+                .as_deref()
+                .unwrap()
+                .contains("invalid credentials")
+        );
+    }
+
+    #[test]
+    fn models_list_populates_picker() {
+        let mut d = Driver::new();
+        d.handle_text(&bridge_frame(
+            "m1",
+            None,
+            &json!({"type":"models_list","models":[{"id":"claude","name":"Claude","provider":"anthropic","reasoning":true,"context_window":200000}],"current":"anthropic/claude"}),
+            None,
+        ));
+        assert_eq!(d.session.models.len(), 1);
+        assert_eq!(d.session.current_model.as_deref(), Some("anthropic/claude"));
+    }
+
+    #[test]
+    fn actions_encode() {
+        let mut d = Driver::new();
+        let frame = d
+            .send_action(Action::ModelSet {
+                provider: "anthropic".into(),
+                model_id: "claude".into(),
+            })
+            .unwrap()
+            .unwrap();
+        let body = pitether_protocol::decode_frame(&frame)
+            .unwrap()
+            .as_msg()
+            .unwrap();
+        assert_eq!(body.ct["action"], "model_set");
+        assert_eq!(body.ct["model_id"], "claude");
+    }
+
+    #[test]
+    fn markdown_is_sanitized() {
+        let html = render_markdown("# Hi\n\n<script>alert(1)</script>\n\n[link](https://x.com)");
+        assert!(html.contains("<h1>"));
+        assert!(!html.contains("<script>"));
+        assert!(html.contains("href=\"https://x.com\""));
+    }
+
+    #[test]
+    fn diff_and_edit_args_extraction() {
+        let lines = render_diff("a\nb\nc\n", "a\nB\nc\n");
+        assert_eq!(lines[1].kind, DiffKind::Removed);
+        assert_eq!(lines[2].kind, DiffKind::Added);
+
+        let args = json!({"path": "f.txt", "edits": [{"oldText": "x", "newText": "y"}]});
+        assert_eq!(
+            diff_pairs_from_args("edit", &args),
+            vec![("x".to_string(), "y".to_string())]
+        );
+        let args = json!({"path": "g.txt", "content": "new file"});
+        assert_eq!(
+            diff_pairs_from_args("write", &args),
+            vec![(String::new(), "new file".to_string())]
+        );
+        assert!(diff_pairs_from_args("bash", &json!({})).is_empty());
+    }
+
+    #[test]
+    fn attachment_validation() {
+        // Small valid png.
+        assert!(validate_attachment("image/png", "iVBORw0KGgo=").is_ok());
+        assert!(validate_attachment("image/svg+xml", "iVBORw0KGgo=").is_err());
+        assert!(validate_attachment("image/png", "").is_err());
+        assert!(validate_attachment("image/png", "data:image/png;base64,AAA").is_err());
+        // Oversized: ~11 MB of base64.
+        let big = "A".repeat(11 * 1024 * 1024 * 4 / 3);
+        assert!(validate_attachment("image/png", &big).is_err());
+        assert_eq!(decoded_b64_len("AAAA"), 3);
+    }
+
+    #[test]
+    fn garbage_frame_sets_error_without_panic() {
+        let mut d = Driver::new();
+        d.handle_text("not json");
+        assert!(d.session.last_error.is_some());
+        d.handle_text("{\"type\":\"control\",\"body\":{\"kind\":\"nonsense\"}}");
+        assert!(d.session.last_error.is_some());
+    }
+}

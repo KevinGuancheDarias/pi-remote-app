@@ -1,0 +1,838 @@
+//! The Leptos (CSR, WASM) UI: login, chat, controls, WebSocket driver loop
+//! with reconnect backoff, E2EE effects, localStorage credentials, and
+//! in-page notifications when the tab is hidden.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::OnceLock;
+
+use leptos::prelude::*;
+use wasm_bindgen::JsCast;
+use wasm_bindgen::closure::Closure;
+use web_sys::{HtmlInputElement, Notification, NotificationOptions, WebSocket};
+
+use pitether_protocol::messages::{Action, WireImage};
+
+use crate::state::{AuthInfo, ConnStatus, DiffKind, Driver, Effect, backoff_delay};
+
+const READY_STATE_OPEN: u16 = 1;
+
+// ---- globals ----
+
+/// The single app-wide driver. Created lazily on first use (from inside the
+/// App component, so a reactive owner exists); `RwSignal` is Copy.
+fn driver() -> RwSignal<Driver> {
+    static DRIVER: OnceLock<RwSignal<Driver>> = OnceLock::new();
+    *DRIVER.get_or_init(|| RwSignal::new(Driver::default()))
+}
+
+/// Shared app state: the live socket plus a one-shot frame to send right
+/// after it opens (the `login` frame on first sign-in). Single-socket app,
+/// so a thread-local beats threading `Rc<Ui>` through every closure.
+struct Ui {
+    ws: RefCell<Option<WebSocket>>,
+    pending: RefCell<Option<String>>,
+    auth: RefCell<Option<AuthInfo>>,
+}
+
+impl Ui {
+    fn new() -> Self {
+        Self {
+            ws: RefCell::new(None),
+            pending: RefCell::new(None),
+            auth: RefCell::new(None),
+        }
+    }
+}
+
+thread_local! {
+    static UI: Ui = Ui::new();
+}
+
+/// Mutate the driver, returning the closure's result.
+fn driver_mut<R>(f: impl FnOnce(&mut Driver) -> R) -> R {
+    let mut out: Option<R> = None;
+    driver().update(|d| out = Some(f(d)));
+    out.expect("driver update ran synchronously")
+}
+
+/// Entry point (called from main on wasm32).
+pub fn run() {
+    leptos::mount::mount_to_body(App);
+}
+
+// ---- localStorage helpers ----
+
+fn window() -> web_sys::Window {
+    web_sys::window().expect("no window")
+}
+
+fn local_storage() -> web_sys::Storage {
+    window()
+        .local_storage()
+        .expect("localStorage unavailable")
+        .expect("storage blocked")
+}
+
+const LS_DEVICE: &str = "pitether.device_id";
+const LS_TOKEN: &str = "pitether.token";
+const LS_USER: &str = "pitether.user";
+const LS_RELAY: &str = "pitether.relay";
+
+fn device_id() -> String {
+    let mut id = local_storage().get_item(LS_DEVICE).unwrap_or(None);
+    if id.is_none() {
+        let fresh = uuid::Uuid::new_v4().simple().to_string();
+        let _ = local_storage().set_item(LS_DEVICE, &fresh);
+        id = Some(fresh);
+    }
+    id.unwrap_or_default()
+}
+
+fn saved_auth() -> Option<AuthInfo> {
+    let token = local_storage().get_item(LS_TOKEN).ok()??;
+    let user = local_storage()
+        .get_item(LS_USER)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "owner".to_string());
+    Some(AuthInfo {
+        token,
+        user,
+        device_id: device_id(),
+        room: "default".to_string(),
+    })
+}
+
+fn clear_saved_auth() {
+    let ls = local_storage();
+    let _ = ls.remove_item(LS_TOKEN);
+    let _ = ls.remove_item(LS_USER);
+}
+
+/// Resolve the relay WS URL: `?relay=` query param wins, then the saved
+/// value, then a same-host :3075 default (protocol-matched).
+fn relay_url() -> String {
+    let loc = window().location();
+    if let Ok(search) = loc.search() {
+        let search = search.trim_start_matches('?');
+        for pair in search.split('&') {
+            if let Some((key, value)) = pair.split_once('=')
+                && key == "relay"
+            {
+                let url = normalize_ws(&value);
+                let _ = local_storage().set_item(LS_RELAY, &url);
+                return url;
+            }
+        }
+    }
+    if let Ok(Some(saved)) = local_storage().get_item(LS_RELAY)
+        && !saved.is_empty()
+    {
+        return normalize_ws(&saved);
+    }
+    let proto = if loc.protocol().map(|p| p == "https:").unwrap_or(false) {
+        "wss"
+    } else {
+        "ws"
+    };
+    format!(
+        "{proto}://{}:3075/ws",
+        loc.hostname().unwrap_or_else(|_| "localhost".into())
+    )
+}
+
+fn normalize_ws(url: &str) -> String {
+    let url = url.trim();
+    if url.starts_with("ws://") || url.starts_with("wss://") {
+        url.to_string()
+    } else if url.starts_with("http://") {
+        url.replacen("http://", "ws://", 1)
+    } else if url.starts_with("https://") {
+        url.replacen("https://", "wss://", 1)
+    } else {
+        format!("ws://{url}")
+    }
+}
+
+// ---- notifications ----
+
+fn maybe_notify(aborted: bool) {
+    let doc = window().document().expect("no document");
+    if !doc.hidden() {
+        return; // tab visible: nothing to do
+    }
+    if Notification::permission() == web_sys::NotificationPermission::Denied {
+        return;
+    }
+    let opts = NotificationOptions::new();
+    opts.set_body(if aborted {
+        "Run aborted."
+    } else {
+        "Pi finished responding."
+    });
+    let _ = Notification::new_with_options("PiTether", &opts);
+}
+
+fn request_notification_permission() {
+    // Fire-and-forget; the browser prompts once.
+    let _ = Notification::request_permission();
+}
+
+// ---- connection driver ----
+
+fn connect() {
+    // Close any previous socket first.
+    UI.with(|ui| {
+        if let Some(old) = ui.ws.borrow_mut().take() {
+            let _ = old.close();
+        }
+    });
+    driver().update(|d| {
+        d.on_new_socket();
+        d.session.status = ConnStatus::Connecting;
+    });
+
+    let url = relay_url();
+    let ws = match WebSocket::new(&url) {
+        Ok(ws) => ws,
+        Err(err) => {
+            web_sys::console::error_1(&format!("ws connect failed: {err:?}").into());
+            schedule_reconnect();
+            return;
+        }
+    };
+
+    // onopen: send the pending login frame, or resume with the saved token.
+    let onopen: Closure<dyn FnMut(web_sys::Event)> =
+        Closure::wrap(Box::new(move |_ev: web_sys::Event| {
+            let frame = UI.with(|ui| {
+                ui.pending.borrow_mut().take().or_else(|| {
+                    let auth = ui.auth.borrow();
+                    auth.as_ref().and_then(|a| {
+                        driver().with(|d| d.resume_frame(&a.token, &a.device_id).ok())
+                    })
+                })
+            });
+            if let Some(frame) = frame {
+                send_on_socket(frame);
+            }
+        }));
+    let onopen_js: js_sys::Function = onopen.into_js_value().dyn_into().unwrap();
+    ws.set_onopen(Some(&onopen_js));
+
+    // onmessage: feed the state machine, apply effects.
+    let onmessage: Closure<dyn FnMut(web_sys::MessageEvent)> =
+        Closure::wrap(Box::new(move |ev: web_sys::MessageEvent| {
+            let Some(text) = ev.data().as_string() else {
+                return;
+            };
+            let effects = driver_mut(|d| d.handle_text(&text));
+            apply_effects(effects);
+        }));
+    let onmessage_js: js_sys::Function = onmessage.into_js_value().dyn_into().unwrap();
+    ws.set_onmessage(Some(&onmessage_js));
+
+    // onclose: mark disconnected, schedule reconnect if we have credentials.
+    let onclose: Closure<dyn FnMut(web_sys::CloseEvent)> =
+        Closure::wrap(Box::new(move |_ev: web_sys::CloseEvent| {
+            UI.with(|ui| ui.ws.borrow_mut().take());
+            driver().update(|d| d.on_disconnected());
+            let has_auth = UI.with(|ui| ui.auth.borrow().is_some());
+            if has_auth {
+                schedule_reconnect();
+            }
+        }));
+    let onclose_js: js_sys::Function = onclose.into_js_value().dyn_into().unwrap();
+    ws.set_onclose(Some(&onclose_js));
+
+    UI.with(|ui| *ui.ws.borrow_mut() = Some(ws));
+}
+
+fn schedule_reconnect() {
+    let attempts = driver().with(|d| d.attempts);
+    let delay = backoff_delay(attempts);
+    web_sys::console::log_1(
+        &format!("reconnecting in {}s (attempt {attempts})", delay.as_secs()).into(),
+    );
+    gloo_timers::callback::Timeout::new(delay.as_millis() as u32, connect).forget();
+}
+
+fn apply_effects(effects: Vec<Effect>) {
+    for effect in effects {
+        match effect {
+            Effect::SendFrame(frame) => send_on_socket(frame),
+            Effect::PersistAuth(auth) => {
+                let ls = local_storage();
+                let _ = ls.set_item(LS_TOKEN, &auth.token);
+                let _ = ls.set_item(LS_USER, &auth.user);
+                UI.with(|ui| *ui.auth.borrow_mut() = Some(auth));
+                driver().update(|d| d.on_connected());
+                request_notification_permission();
+                // Ask for the model list so the picker populates.
+                if let Some(frame) =
+                    driver_mut(|d| d.send_action(Action::ListModels).ok().flatten())
+                {
+                    send_on_socket(frame);
+                }
+            }
+            Effect::ClearAuth => {
+                clear_saved_auth();
+                UI.with(|ui| *ui.auth.borrow_mut() = None);
+            }
+            Effect::NotifyDone { aborted } => maybe_notify(aborted),
+        }
+    }
+}
+
+fn send_on_socket(frame: String) {
+    UI.with(|ui| {
+        if let Some(ws) = ui.ws.borrow().as_ref()
+            && ws.ready_state() == READY_STATE_OPEN
+        {
+            let _ = ws.send_with_str(&frame);
+        }
+    });
+}
+
+// ---- components ----
+
+#[component]
+fn App() -> impl IntoView {
+    // Resume with a saved token, if present.
+    if let Some(auth) = saved_auth() {
+        UI.with(|ui| *ui.auth.borrow_mut() = Some(auth));
+        connect();
+    }
+
+    view! {
+        <div class="app">
+            <StatusBar />
+            {move || {
+                let logged_in = driver().with(|d| d.session.auth.is_some());
+                if logged_in {
+                    view! { <ChatView /> }.into_any()
+                } else {
+                    view! { <LoginView /> }.into_any()
+                }
+            }}
+            <ErrorBar />
+        </div>
+    }
+}
+
+#[component]
+fn StatusBar() -> impl IntoView {
+    view! {
+        <header class="statusbar">
+            <span class="brand">"PiTether"</span>
+            <StatusDot />
+            <SealedBadge />
+        </header>
+    }
+}
+
+#[component]
+fn StatusDot() -> impl IntoView {
+    view! {
+        {move || {
+            let status = driver().with(|d| d.session.status);
+            let (cls, label) = match status {
+                ConnStatus::Connected => ("dot ok", "connected"),
+                ConnStatus::Connecting => ("dot wait", "connecting…"),
+                ConnStatus::Disconnected => ("dot down", "offline"),
+            };
+            let klass = cls.to_string();
+            view! { <span class=klass>{label}</span> }
+        }}
+    }
+}
+
+#[component]
+fn SealedBadge() -> impl IntoView {
+    view! {
+        {move || {
+            let sealed = driver().with(|d| d.session.sealed);
+            if sealed {
+                view! { <span class="badge sealed" title="Payloads are end-to-end encrypted">"E2EE"</span> }
+            } else {
+                view! { <span class="badge" title="Plaintext payloads (bridge offered no X25519 key)">"v1"</span> }
+            }
+        }}
+    }
+}
+
+#[component]
+fn ErrorBar() -> impl IntoView {
+    view! {
+        {move || {
+            let err = driver().with(|d| d.session.last_error.clone());
+            match err {
+                Some(msg) => view! {
+                    <div
+                        class="errorbar"
+                        on:click=move |_| driver().update(|d| d.session.last_error = None)
+                    >
+                        {msg} " ✕"
+                    </div>
+                }
+                    .into_any(),
+                None => ().into_any(),
+            }
+        }}
+    }
+}
+
+#[component]
+fn LoginView() -> impl IntoView {
+    let user = RwSignal::new(String::new());
+    let password = RwSignal::new(String::new());
+    let relay = RwSignal::new(relay_url());
+
+    let on_submit = move |ev: web_sys::SubmitEvent| {
+        ev.prevent_default();
+        let u = user.get();
+        let p = password.get();
+        if u.is_empty() || p.is_empty() {
+            return;
+        }
+        let url = normalize_ws(&relay.get());
+        let _ = local_storage().set_item(LS_RELAY, &url);
+        let frame = driver_mut(|d| d.login_frame(&u, &p, &device_id()).ok()).unwrap_or_default();
+        UI.with(|ui| *ui.pending.borrow_mut() = Some(frame));
+        connect();
+    };
+
+    view! {
+        <main class="login">
+            <h2>"Sign in"</h2>
+            <form on:submit=on_submit>
+                <label>"User"
+                    <input
+                        prop:value=move || user.get()
+                        on:input=move |ev| user.set(event_target_value(&ev))
+                    />
+                </label>
+                <label>"Password"
+                    <input
+                        type="password"
+                        prop:value=move || password.get()
+                        on:input=move |ev| password.set(event_target_value(&ev))
+                    />
+                </label>
+                <label>"Relay URL"
+                    <input
+                        prop:value=move || relay.get()
+                        on:input=move |ev| relay.set(event_target_value(&ev))
+                    />
+                </label>
+                <button type="submit">"Login"</button>
+            </form>
+            <p class="hint">
+                "The browser keeps its token in localStorage and binds it to a generated device id — no keystore on the web."
+            </p>
+        </main>
+    }
+}
+
+fn event_target_value(ev: &web_sys::Event) -> String {
+    ev.target()
+        .and_then(|t| t.dyn_into::<HtmlInputElement>().ok())
+        .map(|i| i.value())
+        .unwrap_or_default()
+}
+
+#[component]
+fn ChatView() -> impl IntoView {
+    let input = RwSignal::new(String::new());
+    // Pending image attachments: (name, mime, base64).
+    let attachments: RwSignal<Vec<(String, String, String)>> = RwSignal::new(Vec::new());
+
+    let on_send = move |ev: web_sys::SubmitEvent| {
+        ev.prevent_default();
+        let text = input.get().trim().to_string();
+        let images: Vec<WireImage> = attachments
+            .get()
+            .into_iter()
+            .map(|(_, mime, data)| WireImage { data, mime })
+            .collect();
+        if text.is_empty() && images.is_empty() {
+            return;
+        }
+        if let Some(frame) =
+            driver_mut(|d| d.send_user_message(&text, images.clone()).ok().flatten())
+        {
+            send_on_socket(frame);
+        }
+        input.set(String::new());
+        attachments.set(Vec::new());
+    };
+
+    let on_keydown = move |ev: web_sys::KeyboardEvent| {
+        if ev.key() == "Enter" && !ev.shift_key() {
+            ev.prevent_default();
+            let text = input.get().trim().to_string();
+            if text.is_empty() {
+                return;
+            }
+            if let Some(frame) =
+                driver_mut(|d| d.send_user_message(&text, Vec::new()).ok().flatten())
+            {
+                send_on_socket(frame);
+            }
+            input.set(String::new());
+            attachments.set(Vec::new());
+        }
+    };
+
+    view! {
+        <main class="chat">
+            <Controls />
+            <TurnList />
+            <BusyBar />
+            <form class="composer" on:submit=on_send>
+                <AttachRow attachments=attachments.clone() />
+                <textarea
+                    rows=2
+                    placeholder="Message Pi… (Enter to send, Shift+Enter for newline)"
+                    prop:value=move || input.get()
+                    on:input=move |ev| input.set(event_target_value(&ev))
+                    on:keydown=on_keydown
+                />
+                <button type="submit">"Send"</button>
+            </form>
+        </main>
+    }
+}
+
+#[component]
+fn AttachRow(attachments: RwSignal<Vec<(String, String, String)>>) -> impl IntoView {
+    let on_files = move |ev: web_sys::Event| {
+        let Some(files) = ev
+            .target()
+            .and_then(|t| t.dyn_into::<HtmlInputElement>().ok())
+            .and_then(|i| i.files())
+        else {
+            return;
+        };
+        let batch = Rc::new(RefCell::new(attachments.get()));
+        for idx in 0..files.length() {
+            let Some(file) = files.item(idx) else {
+                continue;
+            };
+            let mime = file.type_();
+            let file_name = file.name();
+            let Ok(reader) = web_sys::FileReader::new() else {
+                continue;
+            };
+            let batch2 = batch.clone();
+            let reader2 = reader.clone();
+            let cb: Closure<dyn FnMut(web_sys::ProgressEvent)> =
+                Closure::wrap(Box::new(move |_ev: web_sys::ProgressEvent| {
+                    let result = reader2.result().ok().and_then(|r| r.as_string());
+                    let Some(data_url) = result else { return };
+                    let Some(comma) = data_url.find(',') else {
+                        return;
+                    };
+                    let data = data_url[comma + 1..].to_string();
+                    match crate::state::validate_attachment(&mime, &data) {
+                        Ok(()) => {
+                            batch2
+                                .borrow_mut()
+                                .push((file_name.clone(), mime.clone(), data));
+                            attachments.set(batch2.borrow().clone());
+                        }
+                        Err(e) => driver().update(|d| d.session.last_error = Some(e)),
+                    }
+                }));
+            let cb_js: js_sys::Function = cb.into_js_value().dyn_into().unwrap();
+            let _ = reader.set_onload(Some(&cb_js));
+            let _ = reader.read_as_data_url(&file);
+        }
+    };
+
+    view! {
+        <div class="attach-row">
+            <label class="attach-btn" title="Attach image">
+                "📎"
+                <input type="file" accept="image/*" style="display:none" on:change=on_files />
+            </label>
+            {move || {
+                attachments
+                    .get()
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (name, mime, data))| {
+                        view! {
+                            <span class="chip">
+                                <img src=format!("data:{mime};base64,{data}") alt=name.clone() />
+                                {name}
+                                <button
+                                    type="button"
+                                    on:click={
+                                        let attachments = attachments;
+                                        move |_| {
+                                            let mut next = attachments.get();
+                                            if i < next.len() {
+                                                next.remove(i);
+                                                attachments.set(next);
+                                            }
+                                        }
+                                    }
+                                >
+                                    "✕"
+                                </button>
+                            </span>
+                        }
+                    })
+                    .collect_view()
+            }}
+        </div>
+    }
+}
+
+const THINKING_LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+#[component]
+fn Controls() -> impl IntoView {
+    let on_model = move |ev: web_sys::Event| {
+        let value = event_target_value(&ev);
+        let Some((provider, model_id)) = value.split_once('/') else {
+            return;
+        };
+        let action = Action::ModelSet {
+            provider: provider.to_string(),
+            model_id: model_id.to_string(),
+        };
+        if let Some(frame) = driver_mut(|d| d.send_action(action).ok().flatten()) {
+            send_on_socket(frame);
+        }
+    };
+    let on_thinking = move |ev: web_sys::Event| {
+        let level = event_target_value(&ev);
+        let action = Action::ThinkingSet { level };
+        if let Some(frame) = driver_mut(|d| d.send_action(action).ok().flatten()) {
+            send_on_socket(frame);
+        }
+    };
+    let do_action = move |action: Action| {
+        if let Some(frame) = driver_mut(|d| d.send_action(action).ok().flatten()) {
+            send_on_socket(frame);
+        }
+    };
+
+    let compact = do_action.clone();
+    let new_session = do_action.clone();
+
+    view! {
+        <div class="controls">
+            <select on:change=on_model title="Model">
+                <option value="">"model…"</option>
+                {move || {
+                    let (models, current) = driver().with(|d| {
+                        (d.session.models.clone(), d.session.current_model.clone())
+                    });
+                    models
+                        .iter()
+                        .map(|m| {
+                            let value = format!("{}/{}", m.provider, m.id);
+                            let selected = current.as_deref() == Some(value.as_str());
+                            view! { <option value=value selected=selected>{m.name.clone()}</option> }
+                        })
+                        .collect_view()
+                }}
+            </select>
+            <select on:change=on_thinking title="Thinking level">
+                {move || {
+                    let cur = driver().with(|d| d.session.thinking_level.clone());
+                    THINKING_LEVELS
+                        .iter()
+                        .map(|lvl| {
+                            let selected = cur.as_deref() == Some(*lvl);
+                            let lvl_str = lvl.to_string();
+                            view! { <option value=lvl_str.clone() selected=selected>{lvl_str.clone()}</option> }
+                        })
+                        .collect_view()
+                }}
+            </select>
+            <button
+                type="button"
+                title="Compact session context"
+                on:click=move |_| compact(Action::Compact)
+            >
+                "Compact"
+            </button>
+            <button
+                type="button"
+                title="Start a new session"
+                on:click=move |_| new_session(Action::New)
+            >
+                "New"
+            </button>
+            <CancelBtn />
+        </div>
+    }
+}
+
+#[component]
+fn CancelBtn() -> impl IntoView {
+    view! {
+        {move || {
+            let busy = driver().with(|d| d.session.busy);
+            if busy {
+                view! {
+                    <button
+                        type="button"
+                        class="cancel"
+                        on:click=move |_| {
+                            if let Some(frame) = driver_mut(|d| d.send_cancel().ok().flatten()) {
+                                send_on_socket(frame);
+                            }
+                        }
+                    >
+                        "Cancel"
+                    </button>
+                }
+                    .into_any()
+            } else {
+                ().into_any()
+            }
+        }}
+    }
+}
+
+#[component]
+fn BusyBar() -> impl IntoView {
+    view! {
+        {move || {
+            let (busy, queued) = driver().with(|d| (d.session.busy, d.session.queued));
+            if busy || queued > 0 {
+                view! {
+                    <div class="busybar">
+                        {if busy { Some(view! { <span class="spinner" /> "Pi is working…" }) } else { None}}
+                        {if queued > 0 { Some(view! { <span>{format!(" {queued} queued")}</span> }) } else { None}}
+                    </div>
+                }
+                    .into_any()
+            } else {
+                ().into_any()
+            }
+        }}
+    }
+}
+
+#[component]
+fn TurnList() -> impl IntoView {
+    // Auto-scroll to the bottom whenever content grows.
+    leptos::prelude::Effect::new(move |prev: Option<usize>| {
+        let n = driver().with(|d| {
+            d.session.turns.len()
+                + d.session
+                    .turns
+                    .iter()
+                    .map(|t| t.assistant.len())
+                    .sum::<usize>()
+        });
+        if prev.is_some() {
+            scroll_to_bottom();
+        }
+        n
+    });
+
+    view! {
+        <div class="turns">
+            {move || {
+                driver()
+                    .with(|d| d.session.turns.clone())
+                    .into_iter()
+                    .map(|turn| view! { <TurnCard turn=turn /> })
+                    .collect_view()
+            }}
+        </div>
+    }
+}
+
+fn scroll_to_bottom() {
+    if let Some(doc) = window().document()
+        && let Some(body) = doc.body()
+    {
+        let _ = body.scroll_into_view();
+    }
+}
+
+#[component]
+fn TurnCard(turn: crate::state::Turn) -> impl IntoView {
+    let user = turn.user_text.clone();
+    let n_images = turn.images.len();
+    let assistant = turn.assistant.clone();
+    let tool_calls = turn.tool_calls.clone();
+    let aborted = turn.aborted;
+    let markdown = move || crate::state::render_markdown(&assistant);
+
+    view! {
+        <section class="turn">
+            <div class="msg user">
+                <p>{user}</p>
+                {if n_images > 0 { Some(view! { <p class="hint">{format!("{} image(s)", n_images)}</p> }) } else { None}}
+            </div>
+            {tool_calls
+                .into_iter()
+                .map(|tc| view! { <ToolCallCard tc=tc /> })
+                .collect_view()}
+            <div class="msg assistant">
+                <div inner_html=markdown />
+                {if aborted { Some(view! { <p class="hint">"(aborted)"</p> }) } else { None}}
+            </div>
+        </section>
+    }
+}
+
+#[component]
+fn ToolCallCard(tc: crate::state::ToolCall) -> impl IntoView {
+    let args_text = crate::state::format_args(&tc.args);
+    let diffs: Vec<(DiffKind, String)> = crate::state::diff_pairs_from_args(&tc.tool, &tc.args)
+        .into_iter()
+        .flat_map(|(old, new)| {
+            crate::state::render_diff(&old, &new)
+                .into_iter()
+                .map(|l| (l.kind, l.text))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let status = if tc.error.is_some() {
+        "error"
+    } else if tc.is_complete() {
+        "done"
+    } else {
+        "running"
+    };
+    let status_class = format!("tool-status {status}");
+    let result = tc.result.clone();
+    let error = tc.error.clone();
+    let tool = tc.tool.clone();
+
+    view! {
+        <details class="tool">
+            <summary>
+                <span class=status_class>{status}</span>
+                {tool}
+            </summary>
+            <pre class="args">{args_text}</pre>
+            <pre class="diff">
+                {diffs
+                    .into_iter()
+                    .map(|(kind, text)| {
+                        let cls = match kind {
+                            DiffKind::Added => "add",
+                            DiffKind::Removed => "del",
+                            DiffKind::Context => "ctx",
+                        };
+                        view! { <span class=cls>{format!("{text}\n")}</span> }
+                    })
+                    .collect_view()}
+            </pre>
+            {result.map(|r| view! { <pre class="result">{r}</pre> })}
+            {error.map(|e| view! { <pre class="result error">{e}</pre> })}
+        </details>
+    }
+}
