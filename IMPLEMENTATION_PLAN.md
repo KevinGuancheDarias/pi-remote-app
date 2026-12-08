@@ -1,0 +1,148 @@
+# Implementation Plan
+
+Companion to [README.md](README.md). Context for this plan: a full reverse-engineering
+report of remote-pi v0.7.0 (wire protocol, SDK integration, mesh/daemon internals) is
+available at `~/sandbox/remote-pi-investigation/REPORT.md` on the dev machine; protocol
+ideas below reference it.
+
+## 1. Goals & non-goals
+
+**Goal:** run `pi` normally on my machine; from my phone, watch the session stream, send
+prompts (queued or steering), see tool calls, approve/answer interactive prompts, and run
+a small set of session actions. One user, one relay I host.
+
+**Non-goals (v1):** agent mesh (Pi↔Pi), daemon supervision/cron fleet, multi-tenant
+hosting, app-store distribution, E2EE across multiple devices/owners (single owner only).
+
+**Explicit differentiators vs remote-pi 0.7.0:**
+
+1. **E2E encryption of message payloads** — relay routes opaque ciphertext (their `ct` is
+   plain base64(JSON); Noise code was rolled back).
+2. **Tool approval / prompt answering from the phone** — remote-pi's gate is disabled;
+   Pi's extension API (`tool_call` blocking, `ctx.ui` request/response) makes it doable.
+3. **Small surface** — no mesh, no notary blob, no supervisor. Every piece must earn
+   its complexity.
+4. **Tracks current Pi** — built against today's extension API (e.g. `agent_settled`,
+   `deliverAs`), not a 4-month-old snapshot.
+
+## 2. Architecture
+
+```
+ phone / browser ──wss──┐
+                        ├──►  relay (Rust, this repo)  ◄──wss── Pi bridge (TS extension, inside pi)
+ 2nd device   ──wss──┘         auth + route only,                sendUserMessage / event mirroring
+                               zero message parsing (v2: E2EE)
+```
+
+- **Bridge** = a Pi extension package (distributed via `pi install npm:...` or git).
+  Runs inside the live session; never creates its own AgentSession (validated by the
+  remote-pi investigation — that is the whole trick).
+- **Relay** = single-purpose WS router: accepts two classes of client (bridge, phone),
+  authenticates each once, routes framed messages between them by room. No business logic.
+- **Client** = PWA/web first (installable, push via web push later). Native app only if
+  the PWA hits a real wall (background notifications quality).
+
+### Wire protocol (v1 sketch)
+
+Transport: JSON lines over WebSocket. Frames:
+
+- Bridge auth: `hello{pubkey, room}` → `challenge{nonce}` → `auth{sig}` (Ed25519
+  challenge-response — proven design, keep it).
+- Client auth: bearer token from QR pairing (phone is the authenticator, WhatsApp-Web
+  style); optional Ed25519 device key in v2.
+- Routing envelope: `{room, to, id, ct}` where v1 `ct` = JSON (plaintext over wss,
+  documented honestly); v2 `ct` = sealed box (X25519 + ChaCha20-Poly1305), relay never
+  parses it.
+- Message vocabulary: start from remote-pi's proven set (~35 types) trimmed to what we
+  ship: `user_message{text, images?}`, `agent_chunk{delta}`, `tool_request/tool_result`,
+  `agent_done`, `error`, `cancel`, `session_sync`, actions (`compact`, `new`, `model_set`,
+  `thinking_set`, `list_models` → `action_ok/action_error`), approvals
+  (`ui_request/ui_response`). Correlate turns by client-assigned message id (`in_reply_to`).
+- Liveness: relay pings; clients watchdog ~70s idle; reconnect with `[1,2,5,10,30]s` cap.
+- History sync on reconnect: bridge keeps an in-memory buffer fed by `message_end` and
+  replays `session_history` (full substitution, client replaces local cache).
+
+### Pi bridge responsibilities (from the investigation)
+
+- Pairing: `/pir setup` shows QR (`pir://pair?t=<token>&epk=<pubkey>&rm=<room>`),
+  single-use token with TTL; store paired devices; auto-reconnect known devices.
+- Inbound prompt: `pi.sendUserMessage(content, {deliverAs: "steer"})`; queue-and-drain
+  for messages arriving mid-busy-turn; images as multimodal content array.
+- Outbound: subscribe `message_update` (text deltas), `tool_execution_start/end`,
+  `agent_end`, `turn_start/end`; mirror `input` for terminal typing; publish busy/model
+  state.
+- Approvals: intercept via `tool_call` event + `ctx.ui` request/response bridge; phone
+  renders select/confirm; timeout → deny (fail-safe).
+- Actions: `ctx.compact()`, `ctx.newSession()`, `pi.setModel()`, `pi.setThinkingLevel()`,
+  `ctx.modelRegistry.getAvailable()`.
+- Hygiene: filter internal preview messages from `context` events and compaction so they
+  never reach the LLM; dedupe double-loads; clean teardown on `session_shutdown`.
+
+## 3. Phases
+
+### Phase 0 — Scaffolding (½ day)
+
+- `cargo init` workspace: crates `relay` (binary), later `protocol` (shared types),
+  `bridge` stays TS outside the workspace (documented).
+- Choose license (recommend MIT to match the ecosystem; Apache-2.0 if patent grant wanted).
+- CI: fmt, clippy, test on GitHub Actions. rustfmt + cargo-deny.
+- ADR-style note in `docs/` recording the E2EE-later decision and why.
+
+### Phase 1 — Relay MVP (1–2 days)
+
+- axum/tokio WS server; two roles (bridge, client); Ed25519 challenge-response for
+  bridge; token auth for clients; room registry; route `{room,to,ct}` frames verbatim.
+- Single-user assumption; config via env/file; structured logs (no message bodies).
+- Integration test: fake bridge + fake client talk through it.
+- **Exit criterion:** two processes on separate machines hold a conversation via the relay.
+
+### Phase 2 — Bridge MVP (2–3 days)
+
+- TS extension in `bridge/` (own subfolder, its own package.json; pi package manifest).
+- Pairing command + QR; relay connect with auth + reconnect; prompt intake (steer +
+  queue-drain); event mirroring; `session_sync` buffer.
+- Manual test with the phase-1 relay using a throwaway web client (wscat or a 50-line
+  HTML page).
+- **Exit criterion:** send a prompt from the browser client, watch the real session
+  stream back, kill wifi mid-turn, reconnect, get history.
+
+### Phase 3 — Web client (2–4 days)
+
+- Installable PWA: chat view with streaming markdown, tool-call collapsibles, diff view
+  for edits, model/thinking pickers, compact/new buttons, image attach.
+- Reconnect + history substitution; multi-device (two browsers) sanity check.
+- **Exit criterion:** daily-drivable from the phone on LAN/tailnet.
+
+### Phase 4 — Hardening & approvals (2–3 days)
+
+- E2EE: per-session X25519 agreement at pairing (phone holds bridge pubkey from QR),
+  ChaCha20-Poly1305 sealed `ct`; relay stays a dumb router; document trust model.
+- Tool approval from phone (`tool_call` gate + `ui_request/ui_response`), deny-by-default
+  on timeout.
+- Notifications on turn completion (web push); rate limits + max frame sizes on relay;
+  audit log of pairing/auth events.
+
+### Phase 5 — Distribution & polish (ongoing)
+
+- Publish bridge as npm package (`pi install npm:pi-remote-app-bridge`); relay release
+  binaries + docker; versioned protocol with capability negotiation.
+- Native mobile app only if PWA notifications/background prove insufficient.
+
+## 4. Risks & mitigations
+
+| Risk | Mitigation |
+|---|---|
+| Pi extension API churn (the thing that killed remote-pi) | Pin to peer dep range, CI against latest Pi release, keep bridge surface to stable events only |
+| Scope creep toward mesh/daemon | Non-goals list above; every phase has an exit criterion |
+| E2EE retrofit pain | Protocol frames carry opaque `ct` from day 1 so encryption is a drop-in, not a rewrite |
+| Relay sees metadata even with E2EE | Honest docs; single-user self-hosted; LAN/tailnet default recommendation |
+| PWA notification limits on iOS | Fallback: ntfy.sh / Telegram bridge as notification channel; evaluate native app in phase 5 |
+
+## 5. Open questions
+
+- [ ] License: MIT vs Apache-2.0
+- [ ] Repo layout: bridge (TS) inside this repo (polyglot) or separate repo?
+      (Recommendation: monorepo, `bridge/` excluded from cargo workspace)
+- [ ] Single relay for many rooms vs one relay per user (recommendation: many rooms,
+      one account token — keeps the router dumb)
+- [ ] Name: `pi-remote-app` is the repo; user-facing product name TBD

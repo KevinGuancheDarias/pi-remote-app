@@ -1,0 +1,17 @@
+# Rust
+/target/
+Cargo.lock.bak
+
+# Node / bridge
+node_modules/
+bridge/dist/
+
+# Env & secrets
+.env
+*.local
+
+# Editors
+.vscode/
+.idea/
+*.swp
+.DS_Store
