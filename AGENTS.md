@@ -1,0 +1,98 @@
+# AGENTS.md — pi-remote-app
+
+Full context for AI agents working in this repo. Read this before touching anything.
+
+## What this project is
+
+**pi-remote-app** is a small, self-hosted stack for remote-controlling the
+[Pi coding agent](https://github.com/earendil-works/pi) (earendil-works) from a
+phone/browser. Pi runs normally on the user's machine; this project adds:
+
+1. **Bridge** — a TypeScript **Pi extension** that runs *inside* a live Pi session
+   (lives in `bridge/`, own package.json, NOT part of the cargo workspace).
+2. **Relay** — a Rust WebSocket router (this repo's main artifact; crates under the
+   cargo workspace, e.g. `relay/`). Auth + routing only, no business logic.
+3. **Client** — installable PWA/web app first; native mobile only if the PWA hits a wall.
+
+The core architectural insight (validated by reverse-engineering remote-pi v0.7.0):
+**do not reimplement an agent-session client** — the bridge drives Pi purely through the
+extension API (`pi.sendUserMessage`, `pi.on(...)` events, `ctx.compact()/newSession()`,
+`pi.setModel/setThinkingLevel`) and mirrors session events back out. The daemon story,
+if ever needed, is just `pi --mode rpc` with the same extension loaded inside.
+
+## Read first
+
+- `README.md` — scope, non-goals, prior art.
+- `IMPLEMENTATION_PLAN.md` — the authoritative plan: phases 0–5 with exit criteria,
+  wire-protocol sketch, risks. Follow it; don't invent architecture it didn't sanction.
+- Investigation report (on the dev machine, not in this repo):
+  `~/sandbox/remote-pi-investigation/REPORT.md` — complete reverse-engineered spec of
+  remote-pi 0.7.0 (wire protocol, message vocabulary, SDK integration map, trust model).
+  Use it as the reference when designing protocol details.
+
+## Product constraints (do not violate)
+
+- **Single user, one self-hosted relay.** No multi-tenancy, no cloud dependency.
+- **Out of scope (for now):** agent mesh (Pi↔Pi messaging), daemon fleet/cron
+  supervision, app-store distribution. If a task smells like mesh/supervisor work,
+  stop and ask.
+- **E2E-encryption-friendly from day 1:** routing frames carry an opaque `ct` payload
+  so sealing it later is a drop-in. v1 may ship plaintext-over-wss but must not add
+  relay-side parsing that would break that.
+- **Tool approval must be deny-by-default on timeout** (fail-safe, like Pi's own
+  `tool_call` handler error semantics).
+- **Track current Pi APIs.** The predecessor project froze and rotted because Pi's
+  extension API churns. Prefer stable events (`agent_settled`, not `agent_end`, for
+  idle detection). Pin a peer-dependency range and test against latest Pi.
+
+## Key protocol facts worth knowing (from the remote-pi investigation)
+
+- Transport: JSON lines over WebSocket; relay pings ~25s; client watchdog ~70s idle;
+  reconnect backoff `[1,2,5,10,30]s` then capped at 30s.
+- Bridge auth: Ed25519 challenge-response (`hello{pubkey,room}` → `challenge{nonce}` →
+  `auth{sig}`); client auth: bearer token from QR pairing (single-use token, short TTL).
+- Pairing QR shape: `<scheme>://pair?t=<token>&epk=<pi_pubkey>&rm=<room>` (base64url params).
+- Turn correlation: client assigns each message an `id`; every streamed event carries
+  `in_reply_to` = that id. No other turn identifier needed.
+- Mid-turn prompts: `sendUserMessage(content, {deliverAs:"steer"})` — the SDK requires
+  `deliverAs` when a turn is already running; a separate app-owned queue drains at
+  `agent_end` when idle.
+- Reconnect recovery: bridge keeps an in-memory message buffer (fed by `message_end`)
+  and replays `session_history` as full substitution — client replaces its local cache.
+- Internal/preview messages injected into the session must be filtered from `context`
+  events and compaction so they never leak to the LLM.
+- Images: multimodal content array `[{type:"image",data,mimeType},{type:"text",text}]`;
+  wire form `{data:base64, mime}`; validate strictly (size cap, mime whitelist).
+- Proven message vocabulary (~35 types in remote-pi) is catalogued in the report §5 —
+  start from it, trimmed.
+
+## Prior art & licensing
+
+- **remote-pi** (github.com/jacobaraujo7/remote_pi): the `pi-extension` part is **MIT**
+  — extension-level code may be adapted **with attribution**. Its `relay/` (Rust) and
+  `app/` (Flutter) have **no license files** (repo-wide decision pending) — do NOT copy
+  code from those directories into this repo. Protocol *ideas* are fine; their code is off-limits.
+- PiRC / Pi-Remote / pi-telegram: studied for feature scope only. No code reuse.
+
+## Repo conventions
+
+- Default branch: **`master`**.
+- Rust: edition 2024, `cargo fmt` + `cargo clippy -D warnings` clean before commit.
+  (Phase 0 — `cargo init`, CI, license file — not yet done; if starting it, follow
+  IMPLEMENTATION_PLAN.md §3 Phase 0.)
+- Commits: conventional style (`feat:`, `fix:`, `docs:`, `chore:`), scoped when useful
+  (`relay:`, `bridge:`).
+- Git identity for this repo is set locally to the owner's GitHub noreply email — don't
+  change global git config.
+- Keep artifacts grouped: bridge work in `bridge/`, relay in its crate dir, docs in
+  `docs/` (ADRs live there per the plan).
+
+## Environment notes
+
+- Dev machine: Linux server (`KGDL-SERVER02`), cargo at `/mnt/development/cargo/bin`,
+  gh CLI authenticated as `KevinGuancheDarias`.
+- The user already self-hosts a remote-pi relay at `http://192.168.74.1:3074` (legacy;
+  unrelated to this project's relay, but explains why self-hosting matters to him).
+- Pi itself is installed as release 1.8.x under `~/.pi/agent/install/releases/`; its docs
+  (`docs/extensions.md`, `docs/sdk.md`) are the ground truth for bridge API questions —
+  there is also an `introspect` agent type available for Pi SDK lookups.
