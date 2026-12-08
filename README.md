@@ -16,7 +16,7 @@ This project adds three pieces so you can follow and drive your sessions from a 
 | **Relay** | Rust (this repo) | Thin WebSocket router: authenticates the bridge and clients, routes messages, nothing more. Self-hosted; you control the trust boundary. |
 | **CLI** | Rust (this repo) | Setup wizard, account management (user/password + Argon2id), relay control/tunnel, service install, device-token revoke — all user-facing tooling is Rust. The bridge stays a thin pipe into it. |
 | **Client** | Web app: **Leptos** (Rust→WASM) | Chat UI with streaming output, tool-call visibility, and session actions (compact, new session, model/thinking switch). |
-| **Android app** | TBD (research pending) | Native Android; framework choice under research — see `docs/` notes and plan §5. |
+| **Android app** | **Dioxus 0.7** (Rust) | Native Android, UI 100% Rust (WebView-rendered — no HTML/JS/Kotlin to write). See `docs/dioxus-rendering-research.md`. |
 
 ## Why not just use remote-pi?
 

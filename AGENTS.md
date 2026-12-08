@@ -17,9 +17,12 @@ phone/browser. Pi runs normally on the user's machine; this project adds:
 3. **CLI** — Rust binaries in this repo for all user-facing tooling: setup/account
    wizard, relay control, tunnel, service install, device-token management.
 4. **Client** — installable PWA/web app built with **Leptos** (Rust→WASM, decided).
-   Android app: framework choice pending (see `IMPLEMENTATION_PLAN.md` §5 and
-   `docs/android-framework-research.md`); login is user/password + ANDROID_ID device
-   binding, so no QR-scanner requirement.
+5. **Android app** — **Dioxus 0.7 mobile** (decided): UI 100% Rust, WebView-rendered
+   (Rust VDOM → DOM mutations in Android System WebView). Notifications/background-WS
+   glue will be hand-rolled; spike-test WebView `button onclick` bug (#5786) early.
+   Do not propose Tauri/Flutter/Kotlin-shell alternatives without new evidence —
+   rationale in `docs/dioxus-rendering-research.md` and plan §5.
+   Login is user/password + ANDROID_ID device binding, so no QR-scanner requirement.
 
 The core architectural insight (validated by reverse-engineering remote-pi v0.7.0):
 **do not reimplement an agent-session client** — the bridge drives Pi purely through the

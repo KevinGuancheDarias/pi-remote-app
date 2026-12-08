@@ -169,17 +169,18 @@ Transport: JSON lines over WebSocket. Frames:
 - [ ] Repo layout: bridge (TS) inside this repo (polyglot) or separate repo?
       (Recommendation: monorepo, `bridge/` excluded from cargo workspace)
 - [x] ~~Client language~~ — **decided: Leptos** (Rust→WASM) for the web client.
-- [ ] **Android app framework**: research done — see [`docs/android-framework-research.md`](docs/android-framework-research.md)
-      and [`docs/dioxus-rendering-research.md`](docs/dioxus-rendering-research.md).
-      Key finding: **Dioxus mobile on Android is a WebView renderer** (Rust VDOM diffed in
-      Rust → DOM mutations via local WS into Android System WebView/wry) — the *same*
-      substrate as Tauri Mobile, which instead uses hand-written HTML/JS. So the real
-      choice is: **Dioxus** (UI 100% Rust, never touch HTML/Kotlin; notifications/camera
-      hand-rolled) vs **Tauri** (HTML/JS UI; official notification plugin). The Flutter-style
-      pure-Rust renderer (`dioxus-native`, blitz+vello) exists in 0.7 but is experimental
-      and doesn't build for Android yet (#5712). QR pairing was dropped (user/password +
-      ANDROID_ID), voiding Tauri's barcode-scanner edge. **Leaning Dioxus per owner's
-      no-HTML preference — awaiting formal decision.**
+- [x] **Android app framework — decided: Dioxus 0.7 mobile** (owner, 2026-11-30).
+      Rationale: only option where the UI is 100% Rust (never touch HTML/JS/Kotlin);
+      renders via Android System WebView (Rust VDOM diffed in Rust → DOM mutations over
+      local WS), the same substrate as Tauri — so nothing is lost rendering-wise vs the
+      JS alternative. Known costs accepted: notifications/background-WS glue is
+      hand-rolled; spike-test the `button onclick` Android WebView bug (#5786) early.
+      Research: [`docs/android-framework-research.md`](docs/android-framework-research.md),
+      [`docs/dioxus-rendering-research.md`](docs/dioxus-rendering-research.md).
+      Flutter-in-Rust ruled out (no shippable path in 2026; `dioxus-native` custom
+      renderer doesn't build for Android yet — revisit later).
+- [ ] **Android phase timing**: Dioxus app comes after the web client proves the protocol
+      (phase 5+), unless the owner pulls it forward.
 - [ ] Single relay for many rooms vs one relay per user (recommendation: many rooms,
       one account token — keeps the router dumb)
 - [ ] Name: `pi-remote-app` is the repo; user-facing product name TBD
