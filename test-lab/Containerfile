@@ -1,0 +1,61 @@
+# PiTether test-lab image: Pi + bridge extension + relay + pir + mock LLM
+# + the built PWA. Multi-stage so the Rust toolchain never ships.
+#
+# Build (from repo root):  podman build -t pitether-lab -f test-lab/Containerfile .
+# Run:                     podman run -p 127.0.0.1:13075:3075 -p 127.0.0.1:8080:8080 pitether-lab
+
+# ---------- stage 1: Rust binaries ----------
+FROM docker.io/library/rust:1-bookworm AS rustbuild
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY protocol/Cargo.toml protocol/
+COPY relay/Cargo.toml relay/
+COPY pir/Cargo.toml pir/
+COPY client/Cargo.toml client/
+# Dummy sources so dependency compilation is cached independently.
+RUN mkdir protocol/src relay/src pir/src client/src \
+    && echo "" > protocol/src/lib.rs \
+    && echo "fn main() {}" > relay/src/main.rs \
+    && echo "fn main() {}" > pir/src/main.rs \
+    && echo "" > client/src/lib.rs \
+    && cargo build --release -p pitether-relay -p pir || true
+COPY protocol/src protocol/src
+COPY relay/src relay/src
+COPY pir/src pir/src
+RUN touch protocol/src/lib.rs relay/src/main.rs pir/src/main.rs \
+    && cargo build --release -p pitether-relay -p pir
+
+# ---------- stage 2: runtime ----------
+FROM docker.io/library/node:22-bookworm
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/*
+
+# Pi itself. (No other npm packages needed: the PWA static server is
+# dependency-free Node.)
+RUN npm install -g @earendil-works/pi-coding-agent@1.8.0
+
+COPY --from=rustbuild /src/target/release/pitether-relay /usr/local/bin/pitether-relay
+COPY --from=rustbuild /src/target/release/pir /usr/local/bin/pir
+
+# Bridge extension + lab assets.
+COPY bridge /opt/pitether/bridge
+COPY test-lab/mock-llm /opt/pitether/mock-llm
+
+# PWA: CI/developers run `trunk build` in client/ before building the image
+# (dist/ is gitignored). COPY fails loudly if it is missing, which is the
+# intended guard.
+COPY client/dist /opt/pitether/client-dist
+COPY test-lab/static-server.mjs /opt/pitether/static-server.mjs
+
+ENV PI_CODING_AGENT_DIR=/root/.pi/agent \
+    PITETHER_BRIDGE_CONFIG=/root/.config/pitether/bridge.json \
+    HOME=/root
+
+# Lab entrypoint: setup, then mock LLM + relay + Pi (bridge) + static PWA.
+COPY test-lab/container-entrypoint.sh /usr/local/bin/lab-entrypoint
+RUN chmod +x /usr/local/bin/lab-entrypoint
+
+EXPOSE 3075 8080
+CMD ["lab-entrypoint"]

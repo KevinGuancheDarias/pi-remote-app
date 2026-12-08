@@ -11,6 +11,9 @@ client/dist/
 
 # test lab artifacts
 test-lab/.artifacts/
+test-lab/e2e/test-results/
+test-lab/e2e/playwright-report/
+test-lab/e2e/blob-report/
 
 # Env & secrets
 .env
