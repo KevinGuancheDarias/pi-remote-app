@@ -35,6 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `thinking_config` frame and only decides the initial expanded/collapsed
   state; toggling always works. Thinking is display-only and never enters
   the LLM context.
+
 - **Scripted releases**: `scripts/release.sh X.Y.Z` verifies the tree, tags
   `vX.Y.Z`, and rolls master to the next development version.
 
@@ -42,6 +43,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The project now maintains this changelog; every change must be recorded
   here under the appropriate version header (policy in AGENTS.md).
+- README carries an explicit AI-generation disclaimer (all code AI-generated
+  with a local Qwen 4 model, no human code review; functionality tested
+  locally only); CI cancels superseded runs on pull-request updates.
 - **Decluttered session picker**: the PWA room picker now lists only LIVE
   sessions (plus the current room even when its bridge is gone, labelled
   "(offline)"), most recently connected first. Closed sessions move behind
