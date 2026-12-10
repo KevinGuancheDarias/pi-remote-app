@@ -91,6 +91,7 @@ const LS_DEVICE: &str = "pitether.device_id";
 const LS_TOKEN: &str = "pitether.token";
 const LS_USER: &str = "pitether.user";
 const LS_RELAY: &str = "pitether.relay";
+const LS_ROOM: &str = "pitether.room";
 
 fn device_id() -> String {
     let mut id = local_storage().get_item(LS_DEVICE).unwrap_or(None);
@@ -153,6 +154,31 @@ fn relay_url() -> String {
         "{proto}://{}:3075/ws",
         loc.hostname().unwrap_or_else(|_| "localhost".into())
     )
+}
+
+/// Preferred room: `?room=` URL param wins (and is remembered), then the
+/// saved value. `None` lets the state machine auto-join the sole bridged
+/// room when the initial `default` room is empty.
+fn preferred_room() -> Option<String> {
+    let loc = window().location();
+    if let Ok(search) = loc.search() {
+        let search = search.trim_start_matches('?');
+        for pair in search.split('&') {
+            if let Some((key, value)) = pair.split_once('=')
+                && key == "room"
+                && !value.is_empty()
+            {
+                let room = percent_decode(value);
+                let _ = local_storage().set_item(LS_ROOM, &room);
+                return Some(room);
+            }
+        }
+    }
+    local_storage()
+        .get_item(LS_ROOM)
+        .ok()
+        .flatten()
+        .filter(|r| !r.is_empty())
 }
 
 /// Minimal percent-decoding for query values (no deps).
@@ -347,6 +373,8 @@ fn send_on_socket(frame: String) {
 
 #[component]
 fn App() -> impl IntoView {
+    // `?room=` / saved room: joined as soon as the relay's listing arrives.
+    driver().update(|d| d.session.preferred_room = preferred_room());
     // Resume with a saved token, if present.
     if let Some(auth) = saved_auth() {
         UI.with(|ui| *ui.auth.borrow_mut() = Some(auth));
@@ -379,8 +407,62 @@ fn StatusBar() -> impl IntoView {
         <header class="statusbar">
             <span class="brand">"PiTether"</span>
             <StatusDot />
+            <RoomPicker />
             <SealedBadge />
         </header>
+    }
+}
+
+/// Room switcher: one Pi instance per room. The listing arrives with the
+/// auth frame; `●` marks rooms with a live bridge. Switching clears the
+/// local transcript and re-runs the E2EE key exchange — the new bridge
+/// replays its history (`session_history`).
+#[component]
+fn RoomPicker() -> impl IntoView {
+    view! {
+        {move || {
+            let (rooms, current) = driver().with(|d| {
+                (
+                    d.session.rooms.clone(),
+                    d.session.auth.as_ref().map(|a| a.room.clone()),
+                )
+            });
+            if rooms.len() <= 1 && current.is_none() {
+                return ().into_any();
+            }
+            view! {
+                <select
+                    class="room-picker"
+                    title="Room — one Pi instance per room"
+                    on:change=move |ev| {
+                        let room = event_target_value(&ev);
+                        if room.is_empty() || Some(&room) == current.as_ref() {
+                            return;
+                        }
+                        let _ = local_storage().set_item(LS_ROOM, &room);
+                        driver().update(|d| d.session.preferred_room = Some(room.clone()));
+                        if let Some(frame) = driver_mut(|d| d.join_room_frame(&room).ok()) {
+                            send_on_socket(frame);
+                        }
+                    }
+                >
+                    {rooms
+                        .into_iter()
+                        .map(|r| {
+                            let selected = current.as_deref() == Some(r.name.as_str());
+                            let value = r.name.clone();
+                            let label = format!(
+                                "{} {}",
+                                if r.has_bridge { "●" } else { "○" },
+                                r.name
+                            );
+                            view! { <option value=value selected=selected>{label}</option> }
+                        })
+                        .collect_view()}
+                </select>
+            }
+            .into_any()
+        }}
     }
 }
 
@@ -450,6 +532,7 @@ fn LoginView() -> impl IntoView {
         }
         let url = normalize_ws(&relay.get());
         let _ = local_storage().set_item(LS_RELAY, &url);
+        driver().update(|d| d.session.preferred_room = preferred_room());
         let frame = driver_mut(|d| d.login_frame(&u, &p, &device_id()).ok()).unwrap_or_default();
         UI.with(|ui| *ui.pending.borrow_mut() = Some(frame));
         connect();

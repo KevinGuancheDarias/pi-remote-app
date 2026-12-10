@@ -3,7 +3,7 @@
 //! transitions plus outbound effects. No I/O — fully unit-testable on
 //! native; the WASM app drives this from the WebSocket callbacks.
 
-use pitether_protocol::frames::{Body, Control, To};
+use pitether_protocol::frames::{Body, Control, RoomInfo, To};
 use pitether_protocol::messages::{AgentMsg, ClientMsg, HistoryEvent, WireImage, WireModel};
 use pitether_protocol::sealed::{EphemeralKeyPair, SharedKey, seal};
 use pitether_protocol::{Frame, Result as ProtoResult};
@@ -69,6 +69,11 @@ pub struct Session {
     pub thinking_level: Option<String>,
     /// True once this connection's key exchange completed (outbound sealed).
     pub sealed: bool,
+    /// Room listing pushed by the relay (after auth and on demand).
+    pub rooms: Vec<RoomInfo>,
+    /// Room the user asked for (`?room=` URL param / picker / saved): joined
+    /// as soon as the listing arrives, even without a bridge in it.
+    pub preferred_room: Option<String>,
     pub last_error: Option<String>,
     /// Monotonic counter used to synthesize turn ids when the wire gives
     /// us none (deterministic — no RNG — so tests stay reproducible).
@@ -243,6 +248,21 @@ impl Driver {
         pitether_protocol::encode_frame(&frame)
     }
 
+    /// Build a `list_rooms` request frame.
+    pub fn list_rooms_frame(&self) -> ProtoResult<String> {
+        let frame = Frame::control(&Control::ListRooms)?;
+        pitether_protocol::encode_frame(&frame)
+    }
+
+    /// Build a `join_room` frame: moves this connection into another room
+    /// (rooms are independent sessions; no cross-room routing).
+    pub fn join_room_frame(&self, room: &str) -> ProtoResult<String> {
+        let frame = Frame::control(&Control::JoinRoom {
+            room: room.to_string(),
+        })?;
+        pitether_protocol::encode_frame(&frame)
+    }
+
     /// Encode + seal (when sealed) a routed message to the bridge,
     /// wrapping `ct` in the routing envelope.
     fn send_to_bridge(&mut self, ct: &Value, in_reply_to: Option<&str>) -> ProtoResult<String> {
@@ -351,11 +371,13 @@ impl Driver {
                 };
                 self.session.auth = Some(auth.clone());
                 let mut effects = vec![Effect::PersistAuth(auth)];
-                match bridge_x25519 {
-                    Some(pubkey) => effects.extend(self.begin_e2ee(pubkey)),
-                    // v1: channel is plaintext from the start.
-                    None => effects.push(Effect::RequestModels),
+                if let Some(pubkey) = bridge_x25519 {
+                    effects.extend(self.begin_e2ee(pubkey));
                 }
+                // v1 (no bridge key): the relay pushes a `rooms` listing
+                // right after `token`; model-list requests and any silent
+                // room auto-join hang off that frame, so an empty initial
+                // room never fires a doomed `list_models`.
                 effects
             }
             Control::AuthOk {
@@ -373,12 +395,63 @@ impl Driver {
                     // v1 resume: still "connected" — the status flip runs
                     // through PersistAuth, so never drop it here (this path
                     // hits whenever the client outpaces the bridge on a
-                    // relay restart).
-                    (Some(auth), None) => {
-                        vec![Effect::PersistAuth(auth), Effect::RequestModels]
-                    }
+                    // relay restart). RequestModels waits for the `rooms`
+                    // listing the relay sends right after `auth_ok`.
+                    (Some(auth), None) => vec![Effect::PersistAuth(auth)],
                     (None, _) => Vec::new(),
                 }
+            }
+            Control::ListRooms => match self.list_rooms_frame() {
+                Ok(frame) => vec![Effect::SendFrame(frame)],
+                Err(_) => Vec::new(),
+            },
+            Control::Rooms { rooms } => {
+                self.session.rooms.clone_from(rooms);
+                let target = auto_join_room(
+                    &self.session.rooms,
+                    self.session.auth.as_ref().map(|a| a.room.as_str()),
+                    self.session.preferred_room.as_deref(),
+                );
+                match target {
+                    Some(room) => match self.join_room_frame(&room) {
+                        Ok(frame) => vec![Effect::SendFrame(frame)],
+                        Err(_) => Vec::new(),
+                    },
+                    // No move needed: if the current room has a plaintext
+                    // (v1) bridge and no key exchange is in flight, the
+                    // channel is up — ask for models.
+                    None if self.current_room_has_bridge()
+                        && !self.session.sealed
+                        && !self.e2ee.awaiting_ok =>
+                    {
+                        vec![Effect::RequestModels]
+                    }
+                    None => Vec::new(),
+                }
+            }
+            Control::RoomJoined {
+                room,
+                bridge_x25519,
+                ..
+            } => {
+                // Fresh room: local transcript is stale (the new bridge will
+                // replay its own history), and E2EE is per-room.
+                if let Some(auth) = &mut self.session.auth {
+                    auth.room = room.clone();
+                }
+                self.session.turns.clear();
+                self.session.busy = false;
+                self.session.queued = 0;
+                self.on_new_socket();
+                let mut effects = match &self.session.auth {
+                    Some(auth) => vec![Effect::PersistAuth(auth.clone())],
+                    None => Vec::new(),
+                };
+                match bridge_x25519 {
+                    Some(pubkey) => effects.extend(self.begin_e2ee(pubkey)),
+                    None => effects.push(Effect::RequestModels),
+                }
+                effects
             }
             Control::Error { code, message } => {
                 self.session.last_error = Some(format!("{code}: {message}"));
@@ -390,6 +463,17 @@ impl Driver {
             }
             _ => Vec::new(),
         }
+    }
+
+    /// Whether the room this connection currently sits in has a live bridge.
+    fn current_room_has_bridge(&self) -> bool {
+        let Some(auth) = &self.session.auth else {
+            return false;
+        };
+        self.session
+            .rooms
+            .iter()
+            .any(|r| r.name == auth.room && r.has_bridge)
     }
 
     fn begin_e2ee(&mut self, bridge_pub: &str) -> Vec<Effect> {
@@ -518,6 +602,41 @@ impl Driver {
                 Vec::new()
             }
         }
+    }
+}
+
+/// Decide whether the client should silently move rooms after the listing
+/// arrives. Two rules, in order:
+/// 1. An explicitly preferred room (`?room=` param / picker) different from
+///    the current one wins — even when it is absent from the listing or has
+///    no bridge in it (the user asked for it; the relay accepts joining
+///    rooms no bridge has claimed yet).
+/// 2. Otherwise, the single-Pi UX guard: when the initial room has NO
+///    bridge but exactly one other room does, join it (bridges now derive
+///    per-working-directory room names, so a plain `default` login would
+///    otherwise sit in an empty room).
+pub fn auto_join_room(
+    rooms: &[RoomInfo],
+    current: Option<&str>,
+    preferred: Option<&str>,
+) -> Option<String> {
+    if let Some(pref) = preferred {
+        // An explicit choice pins the room: no implicit moves on top of it.
+        return (Some(pref) != current).then(|| pref.to_string());
+    }
+    let current_has_bridge =
+        current.is_some_and(|cur| rooms.iter().any(|r| r.name == cur && r.has_bridge));
+    if current_has_bridge {
+        return None;
+    }
+    let with_bridge: Vec<&str> = rooms
+        .iter()
+        .filter(|r| r.has_bridge && Some(r.name.as_str()) != current)
+        .map(|r| r.name.as_str())
+        .collect();
+    match with_bridge.as_slice() {
+        [only] => Some((*only).to_string()),
+        _ => None,
     }
 }
 
@@ -1017,7 +1136,8 @@ mod tests {
     fn v1_token_resume_marks_connected() {
         // The client outpacing the bridge on a relay restart: AuthOk with
         // no bridge key must still persist auth + flip status via the
-        // PersistAuth effect (the app calls on_connected on it).
+        // PersistAuth effect (the app calls on_connected on it). RequestModels
+        // is deferred to the `rooms` listing the relay pushes right after.
         let mut d = Driver::new();
         d.session.auth = Some(AuthInfo {
             token: "tok".into(),
@@ -1031,11 +1151,156 @@ mod tests {
         })
         .unwrap();
         let effects = d.handle_text(&pitether_protocol::encode_frame(&auth_ok).unwrap());
-        assert!(effects.contains(&Effect::RequestModels));
         assert!(
             effects.iter().any(|e| matches!(e, Effect::PersistAuth(_))),
             "v1 resume must emit PersistAuth so the UI flips to connected"
         );
+        assert!(!effects.contains(&Effect::RequestModels));
+
+        // The rooms listing follows: current room has a bridge (v1) ->
+        // request the model list now.
+        let rooms = Frame::control(&Control::Rooms {
+            rooms: vec![RoomInfo {
+                name: "default".into(),
+                has_bridge: true,
+                bridge_x25519: None,
+            }],
+        })
+        .unwrap();
+        let effects = d.handle_text(&pitether_protocol::encode_frame(&rooms).unwrap());
+        assert!(effects.contains(&Effect::RequestModels));
+    }
+
+    fn room(name: &str, has_bridge: bool, key: Option<&str>) -> RoomInfo {
+        RoomInfo {
+            name: name.into(),
+            has_bridge,
+            bridge_x25519: key.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn auto_join_prefers_explicit_room_then_sole_bridge_room() {
+        let rooms = vec![
+            room("default", false, None),
+            room("kgdl-server02-pi-remote-app", true, Some("bx")),
+        ];
+        // Initial room empty, exactly one other room has a bridge: join it.
+        assert_eq!(
+            auto_join_room(&rooms, Some("default"), None),
+            Some("kgdl-server02-pi-remote-app".to_string())
+        );
+        // Explicit preference wins even without a bridge in it.
+        assert_eq!(
+            auto_join_room(&rooms, Some("default"), Some("elsewhere")),
+            Some("elsewhere".to_string())
+        );
+        // Preference already current: no move.
+        assert_eq!(
+            auto_join_room(&rooms, Some("elsewhere"), Some("elsewhere")),
+            None
+        );
+        // Current room has a bridge: never auto-join away from it.
+        let with_default = vec![
+            room("default", true, Some("bx")),
+            room("other", true, Some("by")),
+        ];
+        assert_eq!(auto_join_room(&with_default, Some("default"), None), None);
+        // Ambiguity (two bridge rooms, current empty): stay put.
+        let two = vec![
+            room("default", false, None),
+            room("a", true, None),
+            room("b", true, None),
+        ];
+        assert_eq!(auto_join_room(&two, Some("default"), None), None);
+    }
+
+    #[test]
+    fn rooms_frame_triggers_silent_join_room() {
+        let mut d = Driver::new();
+        d.session.auth = Some(AuthInfo {
+            token: "tok".into(),
+            user: "kev".into(),
+            device_id: "dev".into(),
+            room: "default".into(),
+        });
+        let rooms = Frame::control(&Control::Rooms {
+            rooms: vec![
+                room("default", false, None),
+                room("host-project", true, Some("bx")),
+            ],
+        })
+        .unwrap();
+        let effects = d.handle_text(&pitether_protocol::encode_frame(&rooms).unwrap());
+        assert_eq!(effects.len(), 1);
+        let frame = match &effects[0] {
+            Effect::SendFrame(f) => pitether_protocol::decode_frame(f).unwrap(),
+            other => panic!("expected SendFrame, got {other:?}"),
+        };
+        match frame.as_control().unwrap() {
+            Control::JoinRoom { room } => assert_eq!(room, "host-project"),
+            other => panic!("wrong control {other:?}"),
+        }
+    }
+
+    #[test]
+    fn room_joined_resets_transcript_and_e2ee() {
+        let mut d = Driver::new();
+        d.session.auth = Some(AuthInfo {
+            token: "tok".into(),
+            user: "kev".into(),
+            device_id: "dev".into(),
+            room: "default".into(),
+        });
+        d.send_user_message("stale chat from the old room", vec![])
+            .unwrap();
+        assert_eq!(d.session.turns.len(), 1);
+
+        let bridge = X25519KeyPair::generate();
+        let joined = Frame::control(&Control::RoomJoined {
+            room: "host-project".into(),
+            bridge_x25519: Some(bridge.public_b64()),
+            version: 2,
+        })
+        .unwrap();
+        let effects = d.handle_text(&pitether_protocol::encode_frame(&joined).unwrap());
+        assert_eq!(d.session.turns.len(), 0, "local chat must be cleared");
+        assert_eq!(d.session.auth.as_ref().unwrap().room, "host-project");
+        assert!(
+            effects.iter().any(|e| matches!(e, Effect::PersistAuth(_))),
+            "UI must flip to connected"
+        );
+        // Fresh key exchange against the new room's bridge key.
+        let client_key = match effects.iter().find_map(|e| match e {
+            Effect::SendFrame(f) => Some(f.clone()),
+            _ => None,
+        }) {
+            Some(f) => f,
+            None => panic!("expected a client_key frame, got {effects:?}"),
+        };
+        match pitether_protocol::decode_frame(&client_key)
+            .unwrap()
+            .as_control()
+            .unwrap()
+        {
+            Control::ClientKey { pubkey, .. } => assert!(!pubkey.is_empty()),
+            other => panic!("wrong control {other:?}"),
+        }
+        assert!(!d.session.sealed);
+    }
+
+    #[test]
+    fn list_rooms_frame_encodes() {
+        let d = Driver::new();
+        let frame = d.list_rooms_frame().unwrap();
+        match pitether_protocol::decode_frame(&frame)
+            .unwrap()
+            .as_control()
+            .unwrap()
+        {
+            Control::ListRooms => {}
+            other => panic!("wrong control {other:?}"),
+        }
     }
 
     #[test]
