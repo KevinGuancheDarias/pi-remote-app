@@ -110,6 +110,9 @@ if ever needed, is just `pi --mode rpc` with the same extension loaded inside.
   `bridge/package.json` + `package-lock.json`. Wire-protocol changes follow semver:
   additive frames = MINOR, breaking = MAJOR. 1.0.0 is the first tagged release
   (working v1: relay + bridge + CLI + PWA, E2EE, multi-room).
+  **Never bump versions by hand:** use `./scripts/release.sh X.Y.Z`, which
+  verifies, tags `vX.Y.Z`, and rolls master to the next dev version
+  (minor +1 by default, `--next` to override, `--dry-run` to preview).
 - Rust: edition 2024, `cargo fmt` + `cargo clippy -D warnings` clean before commit.
   (Phase 0 — `cargo init`, CI, license file — not yet done; if starting it, follow
   IMPLEMENTATION_PLAN.md §3 Phase 0.)

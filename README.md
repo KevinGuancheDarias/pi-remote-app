@@ -118,6 +118,10 @@ rebuild the pieces we need, owned and maintained here.
 
 ## Development
 
+Releases are scripted — `./scripts/release.sh X.Y.Z` verifies the tree, tags
+`vX.Y.Z`, and rolls master to the next development version (minor +1, or
+`--next`), so versions are never bumped by hand. `--dry-run` prints the plan.
+
 ```bash
 cargo test --workspace          # protocol + relay + pir + client state machine
 cargo clippy --workspace --all-targets -- -D warnings
