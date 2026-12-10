@@ -42,6 +42,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The project now maintains this changelog; every change must be recorded
   here under the appropriate version header (policy in AGENTS.md).
+- **Decluttered session picker**: the PWA room picker now lists only LIVE
+  sessions (plus the current room even when its bridge is gone, labelled
+  "(offline)"), most recently connected first. Closed sessions move behind
+  a new `○ N` button in the status bar that opens a modal — most recently
+  disconnected first; picking one joins it exactly like the picker, and
+  both lists update live as bridges come and go. Powered by an additive
+  `last_seen` field on the room listing (`RoomInfo`): the relay stamps
+  bridge connect/disconnect times (old peers default to 0).
 
 ## [1.0.0] - 2026-12-10
 

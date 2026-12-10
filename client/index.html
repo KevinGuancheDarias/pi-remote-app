@@ -46,6 +46,11 @@
         font: inherit; font-size: 12px; cursor: pointer;
         max-width: 45vw; text-overflow: ellipsis;
       }
+      .statusbar button.closed-rooms-btn {
+        background: var(--panel-2); color: var(--text);
+        border: 1px solid #30363d; border-radius: 8px; padding: 4px 8px;
+        font: inherit; font-size: 12px; cursor: pointer; white-space: nowrap;
+      }
       .dot { font-size: 12px; color: var(--muted); }
       .dot::before { content: "● "; }
       .dot.ok { color: var(--ok); }
@@ -191,6 +196,11 @@
         border: 1px solid #30363d; border-radius: 6px; padding: 0 4px;
       }
       .cmd-empty { color: var(--muted); font-size: 13px; padding: 8px; }
+      .modal-title { color: var(--muted); font-size: 12px; padding: 2px 8px; }
+      button.room-row {
+        width: 100%; text-align: left; background: none;
+        border: 0; color: var(--text); font: inherit;
+      }
       .modal-actions { display: flex; gap: 6px; }
       .modal-actions button {
         flex: 1; background: var(--accent); color: #fff; border: 0;

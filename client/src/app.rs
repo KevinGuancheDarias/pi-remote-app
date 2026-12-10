@@ -410,6 +410,17 @@ fn send_on_socket(frame: String) {
     });
 }
 
+/// The one join path, shared by the room picker and the closed-sessions
+/// modal: remember the choice (LS + preferred_room pin) and send
+/// `join_room` over the live socket.
+fn join_room(room: &str) {
+    let _ = local_storage().set_item(LS_ROOM, room);
+    driver().update(|d| d.session.preferred_room = Some(room.to_string()));
+    if let Some(frame) = driver_mut(|d| d.join_room_frame(room).ok()) {
+        send_on_socket(frame);
+    }
+}
+
 // ---- components ----
 
 #[component]
@@ -457,15 +468,19 @@ fn StatusBar() -> impl IntoView {
             <span class="brand">"PiTether"</span>
             <StatusDot />
             <RoomPicker />
+            <ClosedRoomsButton />
             <SealedBadge />
         </header>
     }
 }
 
-/// Room switcher: one Pi instance per room. The listing arrives with the
-/// auth frame; `●` marks rooms with a live bridge. Switching clears the
-/// local transcript and re-runs the E2EE key exchange — the new bridge
-/// replays its history (`session_history`).
+/// Room switcher: one Pi instance per room. Shows ONLY the live sessions
+/// (plus the current room even when its bridge is gone, labelled
+/// "(offline)"), most recently connected first; closed sessions live
+/// behind the `○ N` button (see `ClosedRoomsButton`). `●` marks rooms
+/// with a live bridge. Switching clears the local transcript and re-runs
+/// the E2EE key exchange — the new bridge replays its history
+/// (`session_history`).
 #[component]
 fn RoomPicker() -> impl IntoView {
     view! {
@@ -479,6 +494,7 @@ fn RoomPicker() -> impl IntoView {
             if rooms.len() <= 1 && current.is_none() {
                 return ().into_any();
             }
+            let (picker, _) = crate::state::split_rooms(&rooms, current.as_deref());
             view! {
                 <select
                     class="room-picker"
@@ -488,27 +504,137 @@ fn RoomPicker() -> impl IntoView {
                         if room.is_empty() || Some(&room) == current.as_ref() {
                             return;
                         }
-                        let _ = local_storage().set_item(LS_ROOM, &room);
-                        driver().update(|d| d.session.preferred_room = Some(room.clone()));
-                        if let Some(frame) = driver_mut(|d| d.join_room_frame(&room).ok()) {
-                            send_on_socket(frame);
-                        }
+                        join_room(&room);
                     }
                 >
-                    {rooms
+                    {picker
                         .into_iter()
                         .map(|r| {
                             let selected = current.as_deref() == Some(r.name.as_str());
                             let value = r.name.clone();
-                            let label = format!(
-                                "{} {}",
-                                if r.has_bridge { "●" } else { "○" },
-                                r.name
-                            );
+                            let label = if r.has_bridge {
+                                format!("● {}", r.name)
+                            } else {
+                                format!("{} (offline)", r.name)
+                            };
                             view! { <option value=value selected=selected>{label}</option> }
                         })
                         .collect_view()}
                 </select>
+            }
+            .into_any()
+        }}
+    }
+}
+
+/// Closed-sessions access point for the status bar: a small `○ N` button
+/// (N = number of offline rooms) that opens a modal listing them, most
+/// recently disconnected first. Hidden entirely when nothing is closed.
+/// Both lists are reactive: when a closed session's bridge returns it
+/// leaves the modal for the main picker on its own; when the modal is
+/// open and the current room goes offline, it appears in the list.
+#[component]
+fn ClosedRoomsButton() -> impl IntoView {
+    let open = RwSignal::new(false);
+
+    // Esc closes the modal (the command modal gets this for free from its
+    // focused input; this one has none).
+    let _esc = leptos::leptos_dom::helpers::window_event_listener(
+        leptos::ev::keydown,
+        move |ev: web_sys::KeyboardEvent| {
+            if open.get_untracked() && ev.key() == "Escape" {
+                open.set(false);
+            }
+        },
+    );
+
+    view! {
+        {move || {
+            let (rooms, current) = driver().with(|d| {
+                (
+                    d.session.rooms.clone(),
+                    d.session.auth.as_ref().map(|a| a.room.clone()),
+                )
+            });
+            let (_, closed) = crate::state::split_rooms(&rooms, current.as_deref());
+            if closed.is_empty() {
+                return ().into_any();
+            }
+            let label = format!("○ {}", closed.len());
+            view! {
+                <>
+                    <button
+                        type="button"
+                        class="closed-rooms-btn"
+                        title="Closed sessions (no live bridge) — most recent first"
+                        on:click=move |_| open.set(true)
+                    >
+                        {label}
+                    </button>
+                    <ClosedRoomsModal open=open />
+                </>
+            }
+            .into_any()
+        }}
+    }
+}
+
+/// Modal listing the closed (offline) sessions; clicking an entry joins it
+/// through the same path as the room picker, then closes.
+#[component]
+fn ClosedRoomsModal(open: RwSignal<bool>) -> impl IntoView {
+    view! {
+        {move || {
+            if !open.get() {
+                return ().into_any();
+            }
+            let (rooms, current) = driver().with(|d| {
+                (
+                    d.session.rooms.clone(),
+                    d.session.auth.as_ref().map(|a| a.room.clone()),
+                )
+            });
+            let (_, closed) = crate::state::split_rooms(&rooms, current.as_deref());
+            view! {
+                <div class="modal-overlay">
+                    <div class="modal" role="dialog" aria-label="Closed sessions">
+                        <div class="modal-title">"Closed sessions — most recent first"</div>
+                        <div class="cmd-list">
+                            {if closed.is_empty() {
+                                Some(view! { <div class="cmd-empty">"no closed sessions"</div> })
+                            } else {
+                                None
+                            }}
+                            {closed
+                                .into_iter()
+                                .map(|r| {
+                                    let name = r.name.clone();
+                                    let join_name = name.clone();
+                                    view! {
+                                        <button
+                                            type="button"
+                                            class="cmd-row room-row"
+                                            on:click=move |_| {
+                                                join_room(&join_name);
+                                                open.set(false);
+                                            }
+                                        >
+                                            <span class="cmd-name">{format!("○ {name}")}</span>
+                                        </button>
+                                    }
+                                })
+                                .collect_view()}
+                        </div>
+                        <div class="modal-actions">
+                            <button
+                                type="button"
+                                on:click=move |_| open.set(false)
+                            >
+                                "Cancel"
+                            </button>
+                        </div>
+                    </div>
+                </div>
             }
             .into_any()
         }}

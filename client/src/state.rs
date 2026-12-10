@@ -765,6 +765,38 @@ pub fn auto_join_room(
     }
 }
 
+/// Split a room listing for the session picker UI:
+/// - **picker**: rooms with a live bridge, PLUS the current room even when
+///   it is offline (the user never loses sight of where they are);
+/// - **closed**: offline rooms other than the current one.
+///
+/// Both lists are ordered by most recent first (`last_seen` descending —
+/// connect time for live rooms, disconnect time for closed ones), ties
+/// broken by name ascending so the ordering is deterministic.
+pub fn split_rooms(rooms: &[RoomInfo], current: Option<&str>) -> (Vec<RoomInfo>, Vec<RoomInfo>) {
+    fn is_current(r: &RoomInfo, current: Option<&str>) -> bool {
+        Some(r.name.as_str()) == current
+    }
+    let mut picker: Vec<RoomInfo> = rooms
+        .iter()
+        .filter(|r| r.has_bridge || is_current(r, current))
+        .cloned()
+        .collect();
+    let mut closed: Vec<RoomInfo> = rooms
+        .iter()
+        .filter(|r| !r.has_bridge && !is_current(r, current))
+        .cloned()
+        .collect();
+    let by_recency = |a: &RoomInfo, b: &RoomInfo| {
+        b.last_seen
+            .cmp(&a.last_seen)
+            .then_with(|| a.name.cmp(&b.name))
+    };
+    picker.sort_by(by_recency);
+    closed.sort_by(by_recency);
+    (picker, closed)
+}
+
 /// Case-insensitive substring filter on command names — the modal
 /// dropdown autocompletes while the user types. Matches the FIRST token
 /// only (a leading `/` is ignored), so a half-typed command line with
@@ -1723,6 +1755,7 @@ mod tests {
                 name: "default".into(),
                 has_bridge: true,
                 bridge_x25519: None,
+                last_seen: 0,
             }],
         })
         .unwrap();
@@ -1735,7 +1768,72 @@ mod tests {
             name: name.into(),
             has_bridge,
             bridge_x25519: key.map(Into::into),
+            last_seen: 0,
         }
+    }
+
+    /// A room with an explicit recency timestamp (no bridge key).
+    fn room_seen(name: &str, has_bridge: bool, last_seen: u64) -> RoomInfo {
+        RoomInfo {
+            name: name.into(),
+            has_bridge,
+            bridge_x25519: None,
+            last_seen,
+        }
+    }
+
+    fn names(rooms: &[RoomInfo]) -> Vec<&str> {
+        rooms.iter().map(|r| r.name.as_str()).collect()
+    }
+
+    #[test]
+    fn split_rooms_live_only_picker_and_closed_list_sorted_by_recency() {
+        let rooms = vec![
+            room_seen("old-live", true, 100),
+            room_seen("new-live", true, 300),
+            // Tie with new-live on last_seen: name ascending breaks it.
+            room_seen("a-live", true, 300),
+            room_seen("closed-old", false, 50),
+            room_seen("closed-new", false, 200),
+        ];
+        let (picker, closed) = split_rooms(&rooms, None);
+        assert_eq!(names(&picker), vec!["a-live", "new-live", "old-live"]);
+        assert_eq!(names(&closed), vec!["closed-new", "closed-old"]);
+    }
+
+    #[test]
+    fn split_rooms_keeps_current_offline_room_in_picker_not_closed() {
+        let rooms = vec![room_seen("here", false, 10), room_seen("there", true, 20)];
+        let (picker, closed) = split_rooms(&rooms, Some("here"));
+        assert_eq!(names(&picker), vec!["there", "here"]);
+        assert!(closed.is_empty(), "the current room is never 'closed'");
+    }
+
+    #[test]
+    fn split_rooms_empty_listing() {
+        let (picker, closed) = split_rooms(&[], None);
+        assert!(picker.is_empty() && closed.is_empty());
+        // A current room absent from the listing changes nothing.
+        let (picker, closed) = split_rooms(&[], Some("gone"));
+        assert!(picker.is_empty() && closed.is_empty());
+    }
+
+    #[test]
+    fn split_rooms_room_flipping_bridge_moves_between_lists() {
+        let mut rooms = vec![room_seen("f", true, 5), room_seen("other", false, 9)];
+        let (picker, closed) = split_rooms(&rooms, None);
+        assert_eq!(names(&picker), vec!["f"]);
+        assert_eq!(names(&closed), vec!["other"]);
+        // Bridge drops: f joins the closed list, most recent first.
+        rooms[0].has_bridge = false;
+        let (picker, closed) = split_rooms(&rooms, None);
+        assert!(picker.is_empty());
+        assert_eq!(names(&closed), vec!["other", "f"]);
+        // Bridge returns: f is back in the picker.
+        rooms[0].has_bridge = true;
+        let (picker, closed) = split_rooms(&rooms, None);
+        assert_eq!(names(&picker), vec!["f"]);
+        assert_eq!(names(&closed), vec!["other"]);
     }
 
     #[test]
