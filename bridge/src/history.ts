@@ -41,6 +41,19 @@ export class HistoryBuffer {
     });
   }
 
+  /**
+   * Record a finalized thinking block (from message_end), replayed as a
+   * `"thinking"` history event. Call BEFORE the assistant-text entry of
+   * the same message so replay order matches the transcript.
+   */
+  recordThinking(thinking: string, inReplyTo?: string): void {
+    this.append({
+      type: "thinking",
+      in_reply_to: inReplyTo,
+      payload: { type: "thinking", text: thinking },
+    });
+  }
+
   recordEvent(event: HistoryEvent): void {
     this.append(event);
   }
@@ -67,6 +80,22 @@ export class HistoryBuffer {
     this.events = [];
     this.truncated = false;
   }
+}
+
+/**
+ * Join the `thinking` field of every `type === "thinking"` content block
+ * of an assistant message. Display-only (never sent to the LLM); returns
+ * "" when the message has no thinking blocks or a malformed shape.
+ */
+export function extractThinking(content: unknown): string {
+  if (!Array.isArray(content)) return "";
+  return content
+    .filter((c): c is { type: "thinking"; thinking: string } => {
+      const block = c as { type?: string; thinking?: unknown };
+      return block?.type === "thinking" && typeof block.thinking === "string";
+    })
+    .map((c) => c.thinking)
+    .join("\n\n");
 }
 
 /**

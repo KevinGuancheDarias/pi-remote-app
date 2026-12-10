@@ -93,6 +93,8 @@ export interface WireCommand {
 
 export type AgentMsg =
   | { type: "agent_chunk"; delta: string }
+  | { type: "thinking_chunk"; delta: string }
+  | { type: "thinking_config"; default_expanded: boolean }
   | { type: "tool_request"; tool_call_id: string; tool: string; args: unknown }
   | { type: "tool_result"; tool_call_id: string; result?: string; error?: string }
   | { type: "agent_done"; aborted?: boolean }

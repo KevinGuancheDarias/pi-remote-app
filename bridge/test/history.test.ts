@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 
 import {
   HistoryBuffer,
+  extractThinking,
   isInternalMessage,
   isNoticeMessage,
   filterContext,
@@ -36,6 +37,46 @@ test("truncates at MAX_HISTORY_EVENTS and flags it", () => {
   assert.equal(replay.truncated, true);
   // oldest events dropped
   assert.notEqual((replay.events[0].payload as { delta?: string }).delta, "msg 0");
+});
+
+test("extractThinking joins thinking blocks, ignores other shapes", () => {
+  // Mixed blocks: only type==="thinking" text blocks contribute, joined in
+  // order; text blocks and tool calls are ignored.
+  const content = [
+    { type: "thinking", thinking: "first thought", thinkingSignature: "sig" },
+    { type: "text", text: "answer" },
+    { type: "thinking", thinking: "second thought" },
+    { type: "toolCall", name: "bash" },
+  ];
+  assert.equal(extractThinking(content), "first thought\n\nsecond thought");
+  // Missing/non-string fields are skipped, not stringified.
+  assert.equal(
+    extractThinking([{ type: "thinking" }, { type: "thinking", thinking: 42 }]),
+    "",
+  );
+  // Non-array / empty content.
+  assert.equal(extractThinking("plain string"), "");
+  assert.equal(extractThinking(undefined), "");
+  assert.equal(extractThinking([]), "");
+});
+
+test("thinking history entry precedes the assistant text of the same turn", () => {
+  // Mirrors the message_end call site: recordThinking BEFORE recordMessage,
+  // so replay shows the thinking block above the answer.
+  const h = new HistoryBuffer();
+  h.recordMessage({ role: "user", text: "q", in_reply_to: "m1", timestamp: 1 });
+  h.recordThinking("pondering...", "m1");
+  h.recordMessage({ role: "assistant", text: "answer", in_reply_to: "m1", timestamp: 2 });
+  const replay = h.replay();
+  if (replay.type !== "session_history") throw new Error("unreachable");
+  assert.equal(replay.events.length, 3);
+  assert.deepEqual(
+    replay.events.map((e) => e.type),
+    ["user_message", "thinking", "agent_message"],
+  );
+  const thinking = replay.events[1];
+  assert.equal(thinking.in_reply_to, "m1");
+  assert.deepEqual(thinking.payload, { type: "thinking", text: "pondering..." });
 });
 
 test("clear wipes the buffer", () => {

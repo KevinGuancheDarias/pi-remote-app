@@ -25,7 +25,13 @@ import type {
 import { loadConfig, type BridgeConfig } from "./config.ts";
 import { RelayConnection } from "./connection.ts";
 import { MessageQueue, type Delivery } from "./queue.ts";
-import { HistoryBuffer, isInternalMessage, isNoticeMessage, filterContext } from "./history.ts";
+import {
+  HistoryBuffer,
+  extractThinking,
+  isInternalMessage,
+  isNoticeMessage,
+  filterContext,
+} from "./history.ts";
 import { validateImages } from "./images.ts";
 import { openJson, sealJson, sharedSecret } from "./crypto.ts";
 import {
@@ -64,6 +70,13 @@ interface PromptItem {
 }
 const queue = new MessageQueue<PromptItem>();
 const history = new HistoryBuffer();
+/**
+ * Default expansion state for the client's thinking blocks: `!
+ * getSettings().hideThinkingBlock`. Read at session_start; the owner
+ * flipping it mid-session is rare, and connecting clients always get the
+ * value current at connect time (thinking_config is sent per client).
+ */
+let thinkingDefaultExpanded = false;
 /** client id -> sealed session state (connection-scoped, not session-scoped) */
 const clients = new Map<string, ClientSession>();
 /** Current turn correlation id (seeded from the user_message envelope). */
@@ -340,6 +353,9 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("session_start", async (_event, ctx) => {
     ctxRef = ctx;
+    // Refresh the thinking-display default on every (re)start: the owner
+    // may have toggled hideThinkingBlock in Pi's settings since.
+    thinkingDefaultExpanded = pi.getSettings().hideThinkingBlock !== true;
     if (started) return;
     started = true;
 
@@ -373,6 +389,12 @@ export default function (pi: ExtensionAPI) {
           // picker shows reality instead of defaulting to "off".
           const level = piRef?.getThinkingLevel();
           if (level) sendToClient(control.client, { type: "thinking_level", level });
+          // Thinking blocks default open/closed per the owner's Pi setting
+          // (display-only; every block stays toggleable client-side).
+          sendToClient(control.client, {
+            type: "thinking_config",
+            default_expanded: thinkingDefaultExpanded,
+          });
         } else if (control.kind === "client_left") {
           // The client moved to another room (or vanished): drop its
           // sealed-session state so a later id reuse never inherits a
@@ -452,6 +474,15 @@ export default function (pi: ExtensionAPI) {
     if (update?.type === "text_delta" && typeof update.delta === "string" && update.delta.length > 0) {
       broadcast({ type: "agent_chunk", delta: update.delta }, currentTurnId);
     }
+    // Thinking deltas stream ALWAYS (display-only, never into the LLM
+    // context): hideThinkingBlock only picks the client's default expansion.
+    if (
+      update?.type === "thinking_delta" &&
+      typeof update.delta === "string" &&
+      update.delta.length > 0
+    ) {
+      broadcast({ type: "thinking_chunk", delta: update.delta }, currentTurnId);
+    }
   });
 
   pi.on("message_end", async (event, _ctx) => {
@@ -480,6 +511,11 @@ export default function (pi: ExtensionAPI) {
     }
     if (isInternalMessage(message.customType)) return;
     if (message.role === "assistant") {
+      // Thinking block first, so replay preserves transcript order.
+      const thinking = extractThinking(message.content);
+      if (thinking) {
+        history.recordThinking(thinking, currentTurnId);
+      }
       const text = extractText(message.content);
       if (text) {
         history.recordMessage({
