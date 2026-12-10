@@ -1,6 +1,6 @@
 {
   "name": "pitether-bridge",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "PiTether Pi extension: bridges a live Pi session to the PiTether relay",
   "type": "module",
   "license": "MIT",

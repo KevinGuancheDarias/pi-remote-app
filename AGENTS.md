@@ -104,6 +104,12 @@ if ever needed, is just `pi --mode rpc` with the same extension loaded inside.
   extension loader is Node/jiti) — keep it minimal: pairing/config handoff and the event
   mirror, nothing else. Android framework choice pending research (plan §5).
 - License: **MIT** (decided by owner).
+- **Versioning: Semantic Versioning (semver).** `MAJOR.MINOR.PATCH`, tagged as `vX.Y.Z`
+  (annotated tag on `master`, pushed with the release commit). Bump in lockstep:
+  workspace `Cargo.toml` (`version.workspace = true` crates follow), `Cargo.lock`,
+  `bridge/package.json` + `package-lock.json`. Wire-protocol changes follow semver:
+  additive frames = MINOR, breaking = MAJOR. 1.0.0 is the first tagged release
+  (working v1: relay + bridge + CLI + PWA, E2EE, multi-room).
 - Rust: edition 2024, `cargo fmt` + `cargo clippy -D warnings` clean before commit.
   (Phase 0 — `cargo init`, CI, license file — not yet done; if starting it, follow
   IMPLEMENTATION_PLAN.md §3 Phase 0.)
