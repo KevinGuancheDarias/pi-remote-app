@@ -41,6 +41,7 @@ pir setup \
   --data-dir /data \
   --username "$LAB_USER" --password "$LAB_PASS" --non-interactive \
   --bind "0.0.0.0:${RELAY_PORT}" \
+  --room "${LAB_ROOM:-default}" \
   --bridge-config "$PITETHER_BRIDGE_CONFIG"
 
 # 1. Mock LLM.

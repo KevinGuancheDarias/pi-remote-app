@@ -20,12 +20,16 @@ MOCK_PORT="${MOCK_PORT:-18099}"
 WEB_PORT="${WEB_PORT:-18081}"
 LAB_USER="${LAB_USER:-lab}"
 LAB_PASS="${LAB_PASS:-labpass}"
+# Pin the lab's room explicitly: the bridge would otherwise derive one from
+# the working directory (multi-instance support). The E2E suite (rooms.spec)
+# needs a known room name to test the one-bridge-per-room invariant.
+LAB_ROOM="${LAB_ROOM:-default}"
 CARGO="${CARGO:-cargo}"
 TRUNK="${TRUNK:-trunk}"
 PI_BIN="${PI_BIN:-$(command -v pi || echo "$HOME/.pi/agent/bin/pi")}"
 
 mkdir -p "$RUN" "$LOGS"
-export MOCK_PORT RELAY_PORT WEB_PORT LAB_USER LAB_PASS
+export MOCK_PORT RELAY_PORT WEB_PORT LAB_USER LAB_PASS LAB_ROOM
 
 lab_export_env() {
   export PI_CODING_AGENT_DIR="$ART/pi"
@@ -137,6 +141,7 @@ EOF
     --password "$LAB_PASS" \
     --non-interactive \
     --bind "127.0.0.1:${RELAY_PORT}" \
+    --room "$LAB_ROOM" \
     --bridge-config "$ART/bridge.json"
 }
 

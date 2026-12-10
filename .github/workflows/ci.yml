@@ -86,6 +86,11 @@ jobs:
             curl -sf http://127.0.0.1:8080/ >/dev/null && break
             sleep 2
           done
+      - name: Extract lab bridge config (for rooms.spec.js)
+        run: |
+          mkdir -p test-lab/.artifacts
+          podman cp pitether-lab:/root/.config/pitether/bridge.json \
+            test-lab/.artifacts/bridge.json
       - name: Playwright E2E
         run: |
           cd test-lab/e2e
