@@ -9,6 +9,7 @@ import {
   asEnvelope,
   newId,
   isSealedCt,
+  resolveCommand,
   type Control,
   type Envelope,
 } from "../src/wire.ts";
@@ -67,4 +68,43 @@ test("ids are unique", () => {
 
 test("decodeFrame rejects unknown types", () => {
   assert.throws(() => decodeFrame(JSON.stringify({ type: "nope", body: {} })));
+});
+
+test("resolveCommand accepts a known command line", () => {
+  const commands = [{ name: "review:1" }, { name: "deploy" }, { name: "skill:foo" }];
+  assert.deepEqual(resolveCommand("/review:1", commands), {
+    ok: true,
+    command: "review:1",
+    text: "/review:1",
+  });
+  assert.deepEqual(resolveCommand("/deploy env=prod now", commands), {
+    ok: true,
+    command: "deploy",
+    text: "/deploy env=prod now",
+  });
+  assert.deepEqual(resolveCommand("  /skill:foo extra ", commands), {
+    ok: true,
+    command: "skill:foo",
+    // Regression: the DELIVERED text is trimmed — Pi anchors command
+    // dispatch on startsWith("/") with no trim, so an untrimmed line
+    // would reach the LLM as plain text.
+    text: "/skill:foo extra",
+  });
+});
+
+test("resolveCommand rejects non-commands and unknown names", () => {
+  const commands = [{ name: "review:1" }];
+  // Plain text must never sneak through to the command path...
+  const plain = resolveCommand("hello /world", commands);
+  assert.equal(plain.ok, false);
+  // ...and an unknown command is an error, not a plain-text fallback.
+  const unknown = resolveCommand("/nope args", commands);
+  assert.equal(unknown.ok, false);
+  assert.ok(!unknown.ok && unknown.error.includes("nope"));
+  const bare = resolveCommand("/", commands);
+  assert.equal(bare.ok, false);
+  const empty = resolveCommand("", commands);
+  assert.equal(empty.ok, false);
+  // Prefix matching is NOT resolution: only exact command names run.
+  assert.equal(resolveCommand("/review", commands).ok, false);
 });

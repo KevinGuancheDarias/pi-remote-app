@@ -24,7 +24,7 @@ import type {
 
 import { loadConfig, type BridgeConfig } from "./config.ts";
 import { RelayConnection } from "./connection.ts";
-import { MessageQueue } from "./queue.ts";
+import { MessageQueue, type Delivery } from "./queue.ts";
 import { HistoryBuffer, isInternalMessage, filterContext } from "./history.ts";
 import { validateImages } from "./images.ts";
 import { openJson, sealJson, sharedSecret } from "./crypto.ts";
@@ -33,10 +33,12 @@ import {
   decodeFrame,
   encodeMsg,
   newId,
+  resolveCommand,
   type AgentMsg,
   type ClientMsg,
   type Envelope,
   type To,
+  type WireCommand,
   type WireModel,
 } from "./wire.ts";
 
@@ -52,10 +54,15 @@ const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "ma
 let config: BridgeConfig | null = null;
 let conn: RelayConnection | null = null;
 let ctxRef: ExtensionContext | null = null;
-const queue = new MessageQueue<{
+/** A prompt queued for the session: user text OR a slash-command line. */
+interface PromptItem {
   env: Envelope;
-  msg: Extract<ClientMsg, { type: "user_message" }>;
-}>();
+  /** Ready-to-send `sendUserMessage` content (plain string or image array). */
+  content: unknown;
+  /** Slash-command lines go through Pi with expandPromptTemplates: true. */
+  expandTemplates: boolean;
+}
+const queue = new MessageQueue<PromptItem>();
 const history = new HistoryBuffer();
 /** client id -> sealed session state (connection-scoped, not session-scoped) */
 const clients = new Map<string, ClientSession>();
@@ -117,38 +124,44 @@ const buildContent = (msg: Extract<ClientMsg, { type: "user_message" }>): unknow
   ];
 };
 
-const deliverUserMessage = (
-  env: Envelope,
-  msg: Extract<ClientMsg, { type: "user_message" }>,
-): void => {
-  currentTurnId = env.id;
-  const validated = msg.images ? validateImages(msg.images) : { ok: true as const, images: [] };
-  if (!validated.ok) {
-    sendToClient(String((env.from ?? "")), {
-      type: "error",
-      code: "bad_image",
-      message: validated.error,
-    });
-    return;
+/** Indirection so module-scope code can reach the live ExtensionAPI. */
+let piRef: ExtensionAPI | null = null;
+
+/**
+ * Queue emit callback shared by user messages and slash commands: steer
+ * when busy, send directly otherwise (correlating the turn with the
+ * originating envelope). Returns true when a run started/joined.
+ */
+const emitPrompt = (item: PromptItem, delivery: Delivery): boolean => {
+  if (delivery === "steer") {
+    try {
+      const options = item.expandTemplates
+        ? { deliverAs: "steer" as const, expandPromptTemplates: true }
+        : { deliverAs: "steer" as const };
+      piRef?.sendUserMessage(item.content as never, options);
+      return true; // joined the running turn
+    } catch (err) {
+      log("warn", `steer failed: ${String(err)}`);
+      return false;
+    }
   }
-  const content: unknown = buildContent(msg);
+  currentTurnId = item.env.id;
   try {
-    pi_sendUserMessage(content);
+    if (!piRef) throw new Error("extension not attached");
+    piRef.sendUserMessage(
+      item.content as never,
+      item.expandTemplates ? { expandPromptTemplates: true } : undefined,
+    );
+    return ctxRef ? !ctxRef.isIdle() : false;
   } catch (err) {
-    sendToClient(String(env.from ?? ""), {
+    sendToClient(String(item.env.from ?? ""), {
       type: "error",
       code: "send_failed",
       message: String(err),
     });
+    return false;
   }
 };
-
-/** Indirection so module-scope code can reach the live ExtensionAPI. */
-let piRef: ExtensionAPI | null = null;
-function pi_sendUserMessage(content: unknown): void {
-  if (!piRef) throw new Error("extension not attached");
-  piRef.sendUserMessage(content as never);
-}
 
 const handleClientMsg = (env: Envelope): void => {
   let msg: ClientMsg;
@@ -166,20 +179,16 @@ const handleClientMsg = (env: Envelope): void => {
 
   switch (msg.type) {
     case "user_message": {
-      queue.push({ env, msg }, (item, delivery) => {
-        if (delivery === "steer") {
-          try {
-            piRef?.sendUserMessage(buildContent(item.msg) as never, { deliverAs: "steer" });
-            return true; // joined the running turn
-          } catch (err) {
-            log("warn", `steer failed: ${String(err)}`);
-            return false;
-          }
-        }
-        deliverUserMessage(item.env, item.msg);
-        // If a run started, the rest of the queue waits for agent_settled.
-        return ctxRef ? !ctxRef.isIdle() : false;
-      });
+      const validated = msg.images ? validateImages(msg.images) : { ok: true as const, images: [] };
+      if (!validated.ok) {
+        sendToClient(String(env.from ?? ""), {
+          type: "error",
+          code: "bad_image",
+          message: validated.error,
+        });
+        return;
+      }
+      queue.push({ env, content: buildContent(msg), expandTemplates: false }, emitPrompt);
       broadcastBusy();
       return;
     }
@@ -192,7 +201,7 @@ const handleClientMsg = (env: Envelope): void => {
       return;
     }
     case "action": {
-      void handleAction(msg, env.from ?? "");
+      void handleAction(msg, env);
       return;
     }
     default: {
@@ -207,9 +216,10 @@ const broadcastBusy = (): void => {
 
 const handleAction = async (
   action: Extract<ClientMsg, { type: "action" }>,
-  fromClient: string,
+  env: Envelope,
 ): Promise<void> => {
   const ctx = ctxRef;
+  const fromClient = env.from ?? "";
   const reply = (msg: AgentMsg): void => {
     if (fromClient) sendToClient(fromClient, msg);
     else broadcast(msg);
@@ -275,6 +285,32 @@ const handleAction = async (
         }));
         const current = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
         return reply({ type: "models_list", models, current });
+      }
+      case "list_commands": {
+        if (!piRef) return reply({ type: "action_error", action: "list_commands", message: "extension not attached" });
+        const commands: WireCommand[] = piRef.getCommands().map((c) => ({
+          name: c.name,
+          description: c.description,
+          source: c.source,
+        }));
+        return reply({ type: "commands_list", commands });
+      }
+      case "run_command": {
+        if (!piRef) return reply({ type: "action_error", action: "run_command", message: "extension not attached" });
+        // Strict validation: the first token must name a known command.
+        // Unknown -> action_error, never a plain-text fallback (that is
+        // exactly the bug this feature exists to fix).
+        const resolution = resolveCommand(action.text, piRef.getCommands());
+        if (!resolution.ok) {
+          return reply({
+            type: "action_error",
+            action: "run_command",
+            message: resolution.error,
+          });
+        }
+        queue.push({ env, content: resolution.text, expandTemplates: true }, emitPrompt);
+        broadcastBusy();
+        return reply({ type: "action_ok", action: "run_command" });
       }
       default: {
         return reply({ type: "action_error", action: "unknown", message: "unsupported action" });
@@ -489,10 +525,7 @@ export default function (pi: ExtensionAPI) {
   pi.on("agent_settled", async (event, _ctx) => {
     const aborted = Boolean((event as { aborted?: boolean }).aborted);
     broadcast({ type: "agent_done", aborted });
-    queue.markIdleAndDrain((item) => {
-      deliverUserMessage(item.env, item.msg);
-      return ctxRef ? !ctxRef.isIdle() : false;
-    });
+    queue.markIdleAndDrain(emitPrompt);
     broadcastBusy();
   });
 

@@ -59,7 +59,9 @@ export type Action =
   | { action: "new" }
   | { action: "model_set"; provider: string; model_id: string }
   | { action: "thinking_set"; level: string }
-  | { action: "list_models" };
+  | { action: "list_models" }
+  | { action: "run_command"; text: string }
+  | { action: "list_commands" };
 
 export type ClientMsg =
   | { type: "user_message"; text: string; images?: WireImage[] }
@@ -80,6 +82,15 @@ export interface WireModel {
   context_window?: number;
 }
 
+/** One slash command (extension command, prompt template, or skill). */
+export interface WireCommand {
+  /** Invokable name WITHOUT the leading slash (may be suffixed, e.g. "review:1"). */
+  name: string;
+  description?: string;
+  /** "extension" | "prompt" | "skill". */
+  source: string;
+}
+
 export type AgentMsg =
   | { type: "agent_chunk"; delta: string }
   | { type: "tool_request"; tool_call_id: string; tool: string; args: unknown }
@@ -91,6 +102,7 @@ export type AgentMsg =
   | { type: "action_ok"; action: string; data?: unknown }
   | { type: "action_error"; action: string; message: string }
   | { type: "models_list"; models: WireModel[]; current?: string }
+  | { type: "commands_list"; commands: WireCommand[] }
   | { type: "error"; code: string; message: string }
   | { type: "key_exchange_ok" };
 
@@ -133,4 +145,43 @@ export function newId(): string {
 /** Is this ct a sealed v2 box (base64 string) rather than plaintext JSON? */
 export function isSealedCt(ct: unknown): boolean {
   return typeof ct === "string";
+}
+
+// ---- slash-command helpers (pure) ----
+
+export type CommandResolution =
+  | { ok: true; command: string; /** The command line to deliver: trimmed. */ text: string }
+  | { ok: false; error: string };
+
+/**
+ * Validate a command line against the session's known commands.
+ *
+ * The text must start with `/` (leading/trailing whitespace tolerated for
+ * validation) and its first token (the part before the first space) must
+ * name a command from `pi.getCommands()` — names there carry no leading
+ * slash. Never falls back: an unknown command is an error, not a
+ * plain-text message (that is the whole point of the feature).
+ *
+ * On success, `text` is the TRIMMED line: callers must deliver exactly
+ * that, because Pi's command dispatch/expansion anchors on
+ * `text.startsWith("/")` with no trim — an untrimmed "  /deploy" would
+ * reach the LLM as a plain user message.
+ */
+export function resolveCommand(
+  text: string,
+  commands: ReadonlyArray<Pick<WireCommand, "name">>,
+): CommandResolution {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith("/")) {
+    return { ok: false, error: "not a slash command: must start with '/'" };
+  }
+  const token = trimmed.split(/\s+/)[0] ?? "";
+  const name = token.slice(1);
+  if (name.length === 0) {
+    return { ok: false, error: "empty command name" };
+  }
+  if (!commands.some((c) => c.name === name)) {
+    return { ok: false, error: `unknown command: /${name}` };
+  }
+  return { ok: true, command: name, text: trimmed };
 }
