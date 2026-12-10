@@ -23,7 +23,8 @@ use std::sync::Arc;
 use axum::extract::ws::Message;
 use tokio::sync::{Mutex, mpsc};
 
-use pitether_protocol::MAX_FRAME_BYTES;
+use pitether_protocol::frames::Control;
+use pitether_protocol::{Frame, MAX_FRAME_BYTES, encode_frame};
 use store::Store;
 
 pub use ratelimit::LoginRateLimiter;
@@ -186,6 +187,29 @@ impl Relay {
     pub async fn broadcast_to_clients(&self, room: &str, msg: Message) {
         let rooms = self.rooms.lock().await;
         if let Some(state) = rooms.get(room) {
+            for (_, slot) in state.clients.values() {
+                let _ = slot.tx.try_send(msg.clone());
+            }
+        }
+    }
+
+    /// Build the room-listing frame (relay → client), sent after auth, on
+    /// `list_rooms`, and on every bridge-presence change.
+    pub async fn rooms_message(&self) -> Message {
+        let frame = Frame::control(&Control::Rooms {
+            rooms: self.list_rooms().await,
+        })
+        .expect("rooms frame serializes");
+        Message::Text(encode_frame(&frame).expect("rooms frame encodes").into())
+    }
+
+    /// Push the refreshed room listing to every authenticated client, in
+    /// every room: a bridge appearing or vanishing changes the picker
+    /// everywhere, so fire-and-forget (like `broadcast_to_clients`).
+    pub async fn broadcast_rooms(&self) {
+        let msg = self.rooms_message().await;
+        let rooms = self.rooms.lock().await;
+        for state in rooms.values() {
             for (_, slot) in state.clients.values() {
                 let _ = slot.tx.try_send(msg.clone());
             }
@@ -405,6 +429,54 @@ mod tests {
                 )
                 .await
         );
+    }
+
+    #[tokio::test]
+    async fn broadcast_rooms_reaches_clients_in_every_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let relay = Arc::new(
+            Relay::new(Config {
+                bind: "127.0.0.1:0".parse().unwrap(),
+                data_dir: dir.path().to_path_buf(),
+                default_room: "default".into(),
+            })
+            .unwrap(),
+        );
+        let (tx_a, rx_a) = mpsc::channel::<Message>(4);
+        let (tx_b, rx_b) = mpsc::channel::<Message>(4);
+        relay
+            .register_client("default", "c1".into(), "kev".into(), Slot { tx: tx_a })
+            .await;
+        relay
+            .register_client("other", "c2".into(), "kev".into(), Slot { tx: tx_b })
+            .await;
+        let (tx_bridge, _rx) = mpsc::channel(4);
+        relay
+            .register_bridge("default", "b1".into(), Slot { tx: tx_bridge }, None)
+            .await
+            .unwrap();
+
+        relay.broadcast_rooms().await;
+
+        for mut rx in [rx_a, rx_b] {
+            let msg = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+                .await
+                .expect("broadcast did not reach client")
+                .expect("channel closed");
+            let Message::Text(text) = msg else {
+                panic!("expected a text frame, got {msg:?}");
+            };
+            let frame = pitether_protocol::decode_frame(text.as_str()).unwrap();
+            match frame.as_control().unwrap() {
+                Control::Rooms { rooms } => {
+                    let d = rooms.iter().find(|r| r.name == "default").unwrap();
+                    assert!(d.has_bridge);
+                    let o = rooms.iter().find(|r| r.name == "other").unwrap();
+                    assert!(!o.has_bridge);
+                }
+                other => panic!("expected rooms, got {other:?}"),
+            }
+        }
     }
 
     #[tokio::test]

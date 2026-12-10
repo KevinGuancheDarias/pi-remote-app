@@ -42,15 +42,6 @@ enum ConnState {
     },
 }
 
-/// Room listing frame (relay → client), sent after auth and on `list_rooms`.
-async fn rooms_message(relay: &Relay) -> Message {
-    let frame = Frame::control(&Control::Rooms {
-        rooms: relay.list_rooms().await,
-    })
-    .expect("rooms frame serializes");
-    Message::Text(encode_frame(&frame).expect("rooms frame encodes").into())
-}
-
 fn new_conn_id() -> String {
     uuid::Uuid::now_v7().simple().to_string()[..12].to_string()
 }
@@ -144,6 +135,8 @@ async fn handle_socket(socket: WebSocket, relay: Arc<Relay>, ip: std::net::IpAdd
     match &state {
         ConnState::Bridge { room } => {
             relay.unregister_bridge(room, &conn_id).await;
+            // Bridge presence changed: refresh every client's room listing.
+            relay.broadcast_rooms().await;
             relay.store.audit(audit_entry(
                 "bridge_disconnect",
                 None,
@@ -355,6 +348,9 @@ async fn handle_control(
                         let notify = Control::ClientConnected { client: client_id };
                         let _ = out_tx.send(control_message(&notify)).await;
                     }
+                    // Bridge presence changed: refresh every client's room
+                    // listing (new sessions appear in the picker without F5).
+                    relay.broadcast_rooms().await;
                     Step::Continue
                 }
                 Err(code) => {
@@ -390,7 +386,7 @@ async fn handle_control(
         ) => handle_token_auth(relay, state, out_tx, conn_id, token, device_id, version).await,
         // ---------- authenticated control frames ----------
         (ConnState::Client { .. }, Control::ListRooms) => {
-            let msg = rooms_message(relay).await;
+            let msg = relay.rooms_message().await;
             let _ = out_tx.send(msg).await;
             Step::Continue
         }
@@ -557,7 +553,7 @@ async fn handle_login(
         }))
         .await;
     // Push the room listing so the client can pick (or auto-join) a room.
-    let rooms_msg = rooms_message(relay).await;
+    let rooms_msg = relay.rooms_message().await;
     let _ = out_tx.send(rooms_msg).await;
     *state = ConnState::Client {
         client_id: client_id.clone(),
@@ -636,7 +632,7 @@ async fn handle_token_auth(
             },
         }))
         .await;
-    let rooms_msg = rooms_message(relay).await;
+    let rooms_msg = relay.rooms_message().await;
     let _ = out_tx.send(rooms_msg).await;
     *state = ConnState::Client {
         client_id: client_id.clone(),

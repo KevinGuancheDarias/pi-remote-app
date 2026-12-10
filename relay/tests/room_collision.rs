@@ -288,6 +288,43 @@ async fn two_bridges_in_different_rooms_coexist() {
     }
 }
 
+/// Live room picker: when a bridge registers or disconnects in ANY room, the
+/// relay pushes a refreshed `rooms` listing to every authenticated client —
+/// no re-login, no explicit `list_rooms`.
+#[tokio::test]
+async fn rooms_push_on_bridge_presence_change() {
+    let h = Harness::new().await;
+    // Client logs in while only the (bridge-less) default room exists.
+    let (mut client, rooms) = h.login("dev-push", 1).await;
+    assert_eq!(rooms, vec!["default".to_string()]);
+
+    // A bridge authenticates into a DIFFERENT room: the client (still in
+    // `default`) must receive a pushed rooms listing showing it live.
+    let bridge = h.auth_bridge(1, "second-pi").await;
+    match Harness::wait_control(&mut client, |c| matches!(c, Control::Rooms { .. })).await {
+        Control::Rooms { rooms } => {
+            let r = rooms.iter().find(|r| r.name == "second-pi").unwrap();
+            assert!(r.has_bridge);
+            assert!(r.bridge_x25519.is_some());
+            // The client's own room is still listed too.
+            assert!(rooms.iter().any(|r| r.name == "default"));
+        }
+        other => panic!("expected pushed rooms, got {other:?}"),
+    }
+
+    // Bridge disconnects: another push, now without the bridge.
+    drop(bridge);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    match Harness::wait_control(&mut client, |c| matches!(c, Control::Rooms { .. })).await {
+        Control::Rooms { rooms } => {
+            let r = rooms.iter().find(|r| r.name == "second-pi").unwrap();
+            assert!(!r.has_bridge);
+            assert!(r.bridge_x25519.is_none());
+        }
+        other => panic!("expected pushed rooms after disconnect, got {other:?}"),
+    }
+}
+
 /// `list_rooms` works on demand for authenticated clients, and unauthenticated
 /// connections cannot join rooms.
 #[tokio::test]

@@ -10,6 +10,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Live room picker**: the relay now pushes the refreshed room listing to
+  every authenticated client when a bridge registers or disconnects, so
+  newly opened Pi sessions appear in the PWA session picker without a page
+  reload.
+
 - **Collapsible thinking blocks in the PWA**: the model's thinking streams
   live (`thinking_chunk` frames), is recorded in the session history for
   reconnect replays, and renders Pi-style — a muted `▸ Thinking...` row that
