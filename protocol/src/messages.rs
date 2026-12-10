@@ -15,8 +15,8 @@ pub struct WireImage {
 /// One event in a `session_history` replay (full substitution).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct HistoryEvent {
-    /// Event kind: `user_message` | `agent_chunk` | `tool_request` |
-    /// `tool_result` | `agent_done` | `error`.
+    /// Event kind: `user_message` | `agent_chunk` | `thinking` |
+    /// `tool_request` | `tool_result` | `agent_done` | `error`.
     #[serde(rename = "type")]
     pub kind: String,
     /// Turn correlation id.
@@ -68,6 +68,19 @@ pub enum ClientMsg {
 pub enum AgentMsg {
     /// Streamed assistant text delta.
     AgentChunk { delta: String },
+    /// Streamed assistant *thinking* delta (display-only; correlated by
+    /// `in_reply_to` like `agent_chunk`). Always streamed regardless of the
+    /// owner's `hideThinkingBlock` preference — that setting only decides
+    /// the client-side default expansion (see `ThinkingConfig`).
+    ThinkingChunk { delta: String },
+    /// Thinking-display config (bridge → client sync), sent to each client
+    /// right after connect alongside `ThinkingLevel`. `default_expanded` is
+    /// `!hideThinkingBlock`: it only sets the *initial* expansion state of
+    /// thinking blocks; every block stays toggleable either way.
+    ThinkingConfig {
+        #[serde(default)]
+        default_expanded: bool,
+    },
     /// A tool call started (display-only).
     ToolRequest {
         tool_call_id: String,
@@ -196,6 +209,35 @@ mod tests {
         let json = serde_json::to_string(&m).unwrap();
         assert_eq!(json, r#"{"type":"thinking_level","level":"high"}"#);
         assert_eq!(serde_json::from_str::<AgentMsg>(&json).unwrap(), m);
+    }
+
+    #[test]
+    fn thinking_chunk_roundtrip() {
+        let m = AgentMsg::ThinkingChunk { delta: "hm".into() };
+        let json = serde_json::to_string(&m).unwrap();
+        assert_eq!(json, r#"{"type":"thinking_chunk","delta":"hm"}"#);
+        assert_eq!(serde_json::from_str::<AgentMsg>(&json).unwrap(), m);
+    }
+
+    #[test]
+    fn thinking_config_roundtrip() {
+        let m = AgentMsg::ThinkingConfig {
+            default_expanded: true,
+        };
+        let json = serde_json::to_string(&m).unwrap();
+        assert_eq!(
+            json,
+            r#"{"type":"thinking_config","default_expanded":true}"#
+        );
+        assert_eq!(serde_json::from_str::<AgentMsg>(&json).unwrap(), m);
+        // Missing field defaults to false (never expands by surprise).
+        let bare: AgentMsg = serde_json::from_str(r#"{"type":"thinking_config"}"#).unwrap();
+        assert_eq!(
+            bare,
+            AgentMsg::ThinkingConfig {
+                default_expanded: false
+            }
+        );
     }
 
     #[test]
