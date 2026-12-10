@@ -359,7 +359,15 @@ export default function (pi: ExtensionAPI) {
     if (started) return;
     started = true;
 
-    config = loadConfig();
+    // Room identity is resolved at CONNECT time from the session manager:
+    // session NAME when present, else the first 8 chars of the session id —
+    // so several Pi instances in the same directory each get their own
+    // room. Known limitation (cosmetic): renaming the session or the
+    // `new` action does NOT rename the live room — rooms are
+    // connection-scoped and pick up the new identity on the next connect.
+    const sessionName = ctx.sessionManager?.getSessionName?.();
+    const sessionId = ctx.sessionManager?.getSessionId?.();
+    config = loadConfig(undefined, { name: sessionName, sessionId });
     if (!config) {
       log("info", "no bridge config at ~/.config/pitether/bridge.json; extension idle");
       return;

@@ -10,6 +10,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Per-instance rooms for multiple Pi sessions in the same directory**:
+  the bridge's derived room name now carries the session identity — the
+  session NAME when the session has one, otherwise the first 8 chars of the
+  session id (UUIDv7, unique by construction, so no collision handling) —
+  flattened through the existing sanitizer (e.g.
+  `kgdl-server02-owge-my-work`, `kgdl-server02-owge-01a0a42a`). An explicit
+  `room` pin in `bridge.json` keeps absolute precedence, and the room is
+  resolved at relay-connect time; the PWA room picker already lists every
+  instance as its own session, so there are no client changes. (Cosmetic:
+  renaming the session or the `new` action does not rename the live room —
+  it picks up the new identity on the next connect.)
+
 - **Live room picker**: the relay now pushes the refreshed room listing to
   every authenticated client when a bridge registers or disconnects, so
   newly opened Pi sessions appear in the PWA session picker without a page

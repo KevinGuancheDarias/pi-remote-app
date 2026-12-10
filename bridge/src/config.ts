@@ -4,9 +4,11 @@
  *
  * Room resolution: an explicit `room` in the config wins (back-compat with
  * installs written before multi-room support); otherwise the room is
- * derived from the machine + working directory so two Pi instances in
- * different project dirs auto-separate into different rooms with zero
- * config.
+ * derived from the machine + working directory + session identity so two
+ * Pi instances — even in the *same* directory — auto-separate into
+ * different rooms with zero config. The discriminator is the session name
+ * when the session has one, otherwise the first 8 chars of the session id
+ * (UUIDv7), which is unique by construction — no collision handling.
  */
 import { readFileSync, existsSync } from "node:fs";
 import { homedir, hostname } from "node:os";
@@ -35,17 +37,62 @@ export function sanitizeRoom(value: string): string {
     .join("");
 }
 
+/** How much of the session id becomes the discriminator when unnamed. */
+export const SESSION_ID_PREFIX_LEN = 8;
+
 /**
- * Derived default room: `sanitize(hostname + "/" + basename(cwd))`.
- * Two Pi instances in different project directories on the same machine
- * land in different rooms automatically.
+ * Base room without the session discriminator:
+ * `sanitize(hostname + "/" + basename(cwd))`.
  */
-export function deriveRoom(cwd: string = process.cwd()): string {
+export function deriveRoom(cwd: string = process.cwd(), host: string = hostname()): string {
   const base = basename(cwd) || "root";
-  return sanitizeRoom(`${hostname()}/${base}`);
+  return sanitizeRoom(`${host}/${base}`);
 }
 
-export function loadConfig(path?: string): BridgeConfig | null {
+export interface RoomResolution {
+  room: string;
+  /** True when the room was explicitly pinned in the config file. */
+  explicit: boolean;
+}
+
+/**
+ * The ONE place room naming lives (pure: no sockets, no Pi imports, no
+ * Node APIs — host/dir/session identity are passed in).
+ *
+ * Precedence: explicit config pin > base room + session discriminator.
+ * The discriminator is the session NAME when present, else the first
+ * `SESSION_ID_PREFIX_LEN` chars of the session id (short ids used as-is),
+ * flattened through the same sanitizer as the base (slashes → '-').
+ * Session ids are UUIDv7 — unique by construction, so no collision
+ * handling is needed. If BOTH name and id are missing (shouldn't happen)
+ * the plain base room is used (today's pre-1.1 behavior).
+ */
+export function resolveRoom(input: {
+  /** Explicit `room` from bridge.json; absolute precedence when set. */
+  pinned?: string | null;
+  host: string;
+  dir: string;
+  sessionName?: string | null;
+  sessionId?: string | null;
+}): RoomResolution {
+  const pinned = typeof input.pinned === "string" ? input.pinned.trim() : "";
+  if (pinned) return { room: pinned, explicit: true };
+  const base = deriveRoom(input.dir, input.host);
+  const name = typeof input.sessionName === "string" ? input.sessionName.trim() : "";
+  if (name) return { room: sanitizeRoom(`${base}/${name}`), explicit: false };
+  const id = typeof input.sessionId === "string" ? input.sessionId.trim() : "";
+  if (id) {
+    const discriminator =
+      id.length >= SESSION_ID_PREFIX_LEN ? id.slice(0, SESSION_ID_PREFIX_LEN) : id;
+    return { room: sanitizeRoom(`${base}/${discriminator}`), explicit: false };
+  }
+  return { room: base, explicit: false };
+}
+
+export function loadConfig(
+  path?: string,
+  session?: { name?: string | null; sessionId?: string | null },
+): BridgeConfig | null {
   const p = path ?? defaultConfigPath();
   if (!existsSync(p)) return null;
   try {
@@ -56,11 +103,18 @@ export function loadConfig(path?: string): BridgeConfig | null {
     if (typeof relayUrl !== "string" || typeof ed !== "string" || typeof x !== "string") {
       return null;
     }
-    const explicit = typeof raw.room === "string" && raw.room.length > 0;
+    const pinned = typeof raw.room === "string" && raw.room.length > 0 ? (raw.room as string) : null;
+    const resolved = resolveRoom({
+      pinned,
+      host: hostname(),
+      dir: process.cwd(),
+      sessionName: session?.name,
+      sessionId: session?.sessionId,
+    });
     return {
       relayUrl,
-      room: explicit ? (raw.room as string) : deriveRoom(),
-      roomExplicit: explicit,
+      room: resolved.room,
+      roomExplicit: resolved.explicit,
       ed25519SecretB64: ed,
       x25519SecretB64: x,
     };
