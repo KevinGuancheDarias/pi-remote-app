@@ -187,7 +187,14 @@ impl Harness {
                 bridge_x25519,
                 version,
                 ..
-            } => (ws, token, version, bridge_x25519),
+            } => {
+                // The relay pushes the room listing right after `token`.
+                match Self::recv_control(&mut ws).await {
+                    Control::Rooms { rooms } => assert!(rooms.iter().any(|r| r.name == "default")),
+                    other => panic!("expected rooms, got {other:?}"),
+                }
+                (ws, token, version, bridge_x25519)
+            }
             Control::Error { code, .. } => panic!("login failed: {code}"),
             other => panic!("expected token, got {other:?}"),
         }

@@ -36,7 +36,19 @@ enum ConnState {
         client_id: String,
         user: String,
         room: String,
+        /// Protocol version the client advertised at auth (caps the
+        /// effective version of every room it joins).
+        version: u32,
     },
+}
+
+/// Room listing frame (relay → client), sent after auth and on `list_rooms`.
+async fn rooms_message(relay: &Relay) -> Message {
+    let frame = Frame::control(&Control::Rooms {
+        rooms: relay.list_rooms().await,
+    })
+    .expect("rooms frame serializes");
+    Message::Text(encode_frame(&frame).expect("rooms frame encodes").into())
 }
 
 fn new_conn_id() -> String {
@@ -147,6 +159,11 @@ async fn handle_socket(socket: WebSocket, relay: Arc<Relay>, ip: std::net::IpAdd
             ..
         } => {
             relay.unregister_client(room, client_id).await;
+            // Tell the room's bridge so it drops the stale sealed session.
+            let notify = Control::ClientLeft {
+                client: client_id.clone(),
+            };
+            relay.send_to_bridge(room, control_message(&notify)).await;
             relay.store.audit(audit_entry(
                 "client_disconnect",
                 Some(user),
@@ -372,6 +389,25 @@ async fn handle_control(
             },
         ) => handle_token_auth(relay, state, out_tx, conn_id, token, device_id, version).await,
         // ---------- authenticated control frames ----------
+        (ConnState::Client { .. }, Control::ListRooms) => {
+            let msg = rooms_message(relay).await;
+            let _ = out_tx.send(msg).await;
+            Step::Continue
+        }
+        (
+            ConnState::Client {
+                client_id,
+                user,
+                room: old_room,
+                version,
+            },
+            Control::JoinRoom { room: new_room },
+        ) => {
+            handle_join_room(
+                relay, state, out_tx, client_id, user, old_room, new_room, version,
+            )
+            .await
+        }
         (
             ConnState::Client {
                 client_id, room, ..
@@ -520,10 +556,14 @@ async fn handle_login(
             version: effective,
         }))
         .await;
+    // Push the room listing so the client can pick (or auto-join) a room.
+    let rooms_msg = rooms_message(relay).await;
+    let _ = out_tx.send(rooms_msg).await;
     *state = ConnState::Client {
         client_id: client_id.clone(),
         user: user.clone(),
         room: room.clone(),
+        version,
     };
 
     relay.store.audit(audit_entry(
@@ -596,10 +636,13 @@ async fn handle_token_auth(
             },
         }))
         .await;
+    let rooms_msg = rooms_message(relay).await;
+    let _ = out_tx.send(rooms_msg).await;
     *state = ConnState::Client {
         client_id: client_id.clone(),
         user: device.user.clone(),
         room: room.clone(),
+        version,
     };
     relay.store.audit(audit_entry(
         "auth_token_ok",
@@ -614,6 +657,107 @@ async fn handle_token_auth(
         };
         relay.send_to_bridge(&room, control_message(&notify)).await;
     }
+    Step::Continue
+}
+
+/// `join_room`: move an authenticated client into another room. Rooms are
+/// independent (no mesh): the old bridge learns the client left, the new
+/// one learns it arrived and replays its history, and E2EE is re-negotiated
+/// against the new room's bridge key.
+#[allow(clippy::too_many_arguments)]
+async fn handle_join_room(
+    relay: &Arc<Relay>,
+    state: &mut ConnState,
+    out_tx: &mpsc::Sender<Message>,
+    client_id: String,
+    user: String,
+    old_room: String,
+    new_room: String,
+    version: u32,
+) -> Step {
+    if new_room.is_empty() {
+        let _ = out_tx
+            .send(error_message("bad_frame", "empty room name"))
+            .await;
+        return Step::Continue;
+    }
+    // Idempotent: re-joining the current room just re-confirms it.
+    if new_room == old_room {
+        let bridge_x25519 = relay.live_bridge_x25519(&old_room).await;
+        let effective = if version >= pitether_protocol::PROTOCOL_V2 && bridge_x25519.is_some() {
+            pitether_protocol::PROTOCOL_V2
+        } else {
+            pitether_protocol::PROTOCOL_V1
+        };
+        let _ = out_tx
+            .send(control_message(&Control::RoomJoined {
+                room: old_room.clone(),
+                bridge_x25519: if effective == pitether_protocol::PROTOCOL_V2 {
+                    bridge_x25519
+                } else {
+                    None
+                },
+                version: effective,
+            }))
+            .await;
+        return Step::Continue;
+    }
+
+    let slot = Slot { tx: out_tx.clone() };
+    relay
+        .move_client(&old_room, &new_room, &client_id, user.clone(), slot)
+        .await;
+
+    // Old bridge: drop the sealed-session state for this client.
+    let left = Control::ClientLeft {
+        client: client_id.clone(),
+    };
+    relay
+        .send_to_bridge(&old_room, control_message(&left))
+        .await;
+
+    // E2EE re-negotiation against the new room's bridge.
+    let bridge_x25519 = relay.live_bridge_x25519(&new_room).await;
+    let effective = if version >= pitether_protocol::PROTOCOL_V2 && bridge_x25519.is_some() {
+        pitether_protocol::PROTOCOL_V2
+    } else {
+        pitether_protocol::PROTOCOL_V1
+    };
+    let _ = out_tx
+        .send(control_message(&Control::RoomJoined {
+            room: new_room.clone(),
+            bridge_x25519: if effective == pitether_protocol::PROTOCOL_V2 {
+                bridge_x25519.clone()
+            } else {
+                None
+            },
+            version: effective,
+        }))
+        .await;
+
+    // New bridge: a client just arrived — replay history to it.
+    if relay.room_has_bridge(&new_room).await {
+        let notify = Control::ClientConnected {
+            client: client_id.clone(),
+        };
+        relay
+            .send_to_bridge(&new_room, control_message(&notify))
+            .await;
+    }
+
+    *state = ConnState::Client {
+        client_id: client_id.clone(),
+        user: user.clone(),
+        room: new_room.clone(),
+        version,
+    };
+    relay.store.audit(audit_entry(
+        "client_joined_room",
+        Some(&user),
+        None,
+        Some(&new_room),
+        Some(&format!("from={old_room} client={client_id} v{effective}")),
+    ));
     Step::Continue
 }
 

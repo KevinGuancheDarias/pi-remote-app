@@ -35,8 +35,10 @@ pub struct Config {
     pub bind: SocketAddr,
     /// Data dir holding users.json, devices.json, bridges.json, audit.jsonl.
     pub data_dir: PathBuf,
-    /// Room clients join (the bridge may declare its own room in `hello`;
-    /// clients always use this one).
+    /// Room clients join first. Bridges may declare their own room in
+    /// `hello`; authenticated clients can move between rooms with
+    /// `join_room` (each room is an independent bridge+clients session —
+    /// no mesh, no cross-room routing).
     pub default_room: String,
 }
 
@@ -205,6 +207,51 @@ impl Relay {
         rooms.get(room).and_then(|r| r.bridge_x25519.clone())
     }
 
+    /// Move an authenticated client from one room to another: unregister
+    /// from `from_room`, register in `to_room`. Returns nothing; callers
+    /// notify the bridges themselves.
+    pub async fn move_client(
+        &self,
+        from_room: &str,
+        to_room: &str,
+        client_id: &str,
+        user: String,
+        slot: Slot,
+    ) {
+        let mut rooms = self.rooms.lock().await;
+        if let Some(state) = rooms.get_mut(from_room) {
+            state.clients.remove(client_id);
+        }
+        rooms
+            .entry(to_room.to_string())
+            .or_insert_with(RoomState::new)
+            .clients
+            .insert(client_id.to_string(), (user, slot));
+    }
+
+    /// Listing of every known room: names, bridge presence, and the live
+    /// bridge's X25519 key. The configured default room always appears
+    /// (clients land there first, even before any bridge dials in).
+    pub async fn list_rooms(&self) -> Vec<pitether_protocol::frames::RoomInfo> {
+        let rooms = self.rooms.lock().await;
+        let mut names: Vec<&String> = rooms.keys().collect();
+        if !rooms.contains_key(&self.config.default_room) {
+            names.push(&self.config.default_room);
+        }
+        names.sort();
+        names
+            .into_iter()
+            .map(|name| {
+                let state = rooms.get(name);
+                pitether_protocol::frames::RoomInfo {
+                    name: name.clone(),
+                    has_bridge: state.map(|s| s.bridge.is_some()).unwrap_or(false),
+                    bridge_x25519: state.and_then(|s| s.bridge_x25519.clone()),
+                }
+            })
+            .collect()
+    }
+
     /// Rate-limiter access for the connection handler.
     pub(crate) async fn limiter(&self) -> tokio::sync::MutexGuard<'_, LoginRateLimiter> {
         self.limiter.lock().await
@@ -266,5 +313,114 @@ mod tests {
         );
         relay.unregister_bridge("default", "b1").await;
         assert!(!relay.room_has_bridge("default").await);
+    }
+
+    #[tokio::test]
+    async fn multiple_rooms_hold_independent_bridges() {
+        let dir = tempfile::tempdir().unwrap();
+        let relay = Arc::new(
+            Relay::new(Config {
+                bind: "127.0.0.1:0".parse().unwrap(),
+                data_dir: dir.path().to_path_buf(),
+                default_room: "default".into(),
+            })
+            .unwrap(),
+        );
+        let slot = || Slot {
+            // The receiver is intentionally leaked: sends must never fail
+            // while the registry holds the slot.
+            tx: {
+                let (tx, rx) = mpsc::channel::<Message>(4);
+                std::mem::forget(rx);
+                tx
+            },
+        };
+        relay
+            .register_bridge("default", "b1".into(), slot(), Some("x1".into()))
+            .await
+            .unwrap();
+        relay
+            .register_bridge("home-pi/project-a", "b2".into(), slot(), Some("x2".into()))
+            .await
+            .unwrap();
+        assert!(relay.room_has_bridge("default").await);
+        assert!(relay.room_has_bridge("home-pi/project-a").await);
+
+        let listing = relay.list_rooms().await;
+        let names: Vec<&str> = listing.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, vec!["default", "home-pi/project-a"]);
+        let a = listing.iter().find(|r| r.name == "default").unwrap();
+        assert!(a.has_bridge);
+        assert_eq!(a.bridge_x25519.as_deref(), Some("x1"));
+
+        // Unregistering one bridge leaves the other room untouched.
+        relay.unregister_bridge("default", "b1").await;
+        assert!(!relay.room_has_bridge("default").await);
+        assert!(relay.room_has_bridge("home-pi/project-a").await);
+        let listing = relay.list_rooms().await;
+        let a = listing.iter().find(|r| r.name == "default").unwrap();
+        assert!(!a.has_bridge && a.bridge_x25519.is_none());
+    }
+
+    #[tokio::test]
+    async fn client_move_between_rooms() {
+        let dir = tempfile::tempdir().unwrap();
+        let relay = Arc::new(
+            Relay::new(Config {
+                bind: "127.0.0.1:0".parse().unwrap(),
+                data_dir: dir.path().to_path_buf(),
+                default_room: "default".into(),
+            })
+            .unwrap(),
+        );
+        let (tx, _rx) = mpsc::channel(4);
+        relay
+            .register_client(
+                "default",
+                "c1".into(),
+                "kev".into(),
+                Slot { tx: tx.clone() },
+            )
+            .await;
+        assert_eq!(relay.client_count("default").await, 1);
+
+        relay
+            .move_client("default", "other", "c1", "kev".into(), Slot { tx })
+            .await;
+        assert_eq!(relay.client_count("default").await, 0);
+        assert_eq!(relay.client_count("other").await, 1);
+
+        // Routing only reaches the new room.
+        assert!(
+            relay
+                .send_to_client("other", "c1", axum::extract::ws::Message::Text("x".into()))
+                .await
+        );
+        assert!(
+            !relay
+                .send_to_client(
+                    "default",
+                    "c1",
+                    axum::extract::ws::Message::Text("x".into())
+                )
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn list_rooms_includes_empty_default_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let relay = Arc::new(
+            Relay::new(Config {
+                bind: "127.0.0.1:0".parse().unwrap(),
+                data_dir: dir.path().to_path_buf(),
+                default_room: "default".into(),
+            })
+            .unwrap(),
+        );
+        let listing = relay.list_rooms().await;
+        assert_eq!(listing.len(), 1);
+        assert_eq!(listing[0].name, "default");
+        assert!(!listing[0].has_bridge);
     }
 }
