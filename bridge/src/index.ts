@@ -308,6 +308,11 @@ export default function (pi: ExtensionAPI) {
       log("info", "no bridge config at ~/.config/pitether/bridge.json; extension idle");
       return;
     }
+    log(
+      "info",
+      `relay ${config.relayUrl} room ${config.room}` +
+        (config.roomExplicit ? "" : " (derived)"),
+    );
 
     conn = new RelayConnection(config, {
       log,
@@ -324,6 +329,11 @@ export default function (pi: ExtensionAPI) {
           clients.set(control.client, { sealed: false });
           // Full substitution replay for the (re)connecting client.
           sendToClient(control.client, history.replay());
+        } else if (control.kind === "client_left") {
+          // The client moved to another room (or vanished): drop its
+          // sealed-session state so a later id reuse never inherits a
+          // stale shared key.
+          clients.delete(control.client);
         } else if (control.kind === "client_key") {
           if (!config) return;
           try {

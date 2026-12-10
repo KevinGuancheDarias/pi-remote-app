@@ -30,6 +30,11 @@ export type Control =
   | { kind: "client_key"; client: string; pubkey: string }
   | { kind: "key_exchange_ok"; client: string }
   | { kind: "client_connected"; client: string }
+  | { kind: "client_left"; client: string }
+  | { kind: "rooms"; rooms: Array<{ name: string; has_bridge: boolean; bridge_x25519?: string }> }
+  | { kind: "list_rooms" }
+  | { kind: "join_room"; room: string }
+  | { kind: "room_joined"; room: string; bridge_x25519?: string; version: number }
   | { kind: "error"; code: string; message: string }
   | { kind: "pong" };
 
