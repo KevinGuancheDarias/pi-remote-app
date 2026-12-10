@@ -4,7 +4,9 @@
 //! native; the WASM app drives this from the WebSocket callbacks.
 
 use pitether_protocol::frames::{Body, Control, RoomInfo, To};
-use pitether_protocol::messages::{AgentMsg, ClientMsg, HistoryEvent, WireImage, WireModel};
+use pitether_protocol::messages::{
+    AgentMsg, ClientMsg, HistoryEvent, WireCommand, WireImage, WireModel,
+};
 use pitether_protocol::sealed::{EphemeralKeyPair, SharedKey, seal};
 use pitether_protocol::{Frame, Result as ProtoResult};
 use serde_json::{Value, json};
@@ -66,6 +68,9 @@ pub struct Session {
     pub queued: u32,
     pub models: Vec<WireModel>,
     pub current_model: Option<String>,
+    /// Slash commands (extensions / prompt templates / skills) of the
+    /// connected session, refreshed on connect and every modal open.
+    pub commands: Vec<WireCommand>,
     pub thinking_level: Option<String>,
     /// True once this connection's key exchange completed (outbound sealed).
     pub sealed: bool,
@@ -97,6 +102,8 @@ pub enum Effect {
     NotifyDone { aborted: bool },
     /// Connection is ready (post key-exchange on v2): ask for the model list.
     RequestModels,
+    /// Connection is ready: ask for the slash-command list.
+    RequestCommands,
     /// Save these credentials for reconnects.
     PersistAuth(AuthInfo),
     /// Drop saved credentials (auth rejected).
@@ -274,11 +281,27 @@ impl Driver {
     /// Encode + seal (when sealed) a routed message to the bridge,
     /// wrapping `ct` in the routing envelope.
     fn send_to_bridge(&mut self, ct: &Value, in_reply_to: Option<&str>) -> ProtoResult<String> {
+        let id = self.session.new_id();
+        self.send_envelope(id, ct, in_reply_to)
+    }
+
+    /// Like `send_to_bridge`, but with an explicit envelope id — the caller
+    /// pre-allocated it (e.g. as a turn id) and events will correlate on it.
+    fn send_with_id(&mut self, id: &str, ct: &Value) -> ProtoResult<String> {
+        self.send_envelope(id.to_string(), ct, None)
+    }
+
+    fn send_envelope(
+        &mut self,
+        id: String,
+        ct: &Value,
+        in_reply_to: Option<&str>,
+    ) -> ProtoResult<String> {
         let sealed = self.e2ee.seal_ct(ct)?;
         let body = Body {
             to: To::Bridge,
             from: None,
-            id: self.session.new_id(),
+            id,
             in_reply_to: in_reply_to.map(str::to_string),
             ct: sealed,
         };
@@ -315,6 +338,34 @@ impl Driver {
             },
         })?;
         Ok(Some(self.send_to_bridge(&ct, Some(&id))?))
+    }
+
+    /// Dispatch a slash-command line through the bridge's `run_command`
+    /// action (Pi's command path — never plain text to the LLM). The turn
+    /// is recorded up front with the envelope's id so streamed events
+    /// (in_reply_to = that id) attach to it, exactly like a user message.
+    pub fn send_run_command(&mut self, text: &str) -> ProtoResult<Option<String>> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Ok(None);
+        }
+        let id = self.session.new_id();
+        let ct = serde_json::to_value(ClientMsg::Action(
+            pitether_protocol::messages::Action::RunCommand {
+                text: text.to_string(),
+            },
+        ))?;
+        let frame = self.send_with_id(&id, &ct)?;
+        self.session.turns.push(Turn {
+            id,
+            user_text: text.to_string(),
+            images: Vec::new(),
+            assistant: String::new(),
+            tool_calls: Vec::new(),
+            done: false,
+            aborted: false,
+        });
+        Ok(Some(frame))
     }
 
     pub fn send_cancel(&mut self) -> ProtoResult<Option<String>> {
@@ -432,7 +483,7 @@ impl Driver {
                         && !self.session.sealed
                         && !self.e2ee.awaiting_ok =>
                     {
-                        vec![Effect::RequestModels]
+                        vec![Effect::RequestModels, Effect::RequestCommands]
                     }
                     None => Vec::new(),
                 }
@@ -450,6 +501,9 @@ impl Driver {
                 self.session.turns.clear();
                 self.session.busy = false;
                 self.session.queued = 0;
+                // Commands belong to the old session: drop the stale list
+                // (the fresh bridge re-sends its own on RequestCommands).
+                self.session.commands.clear();
                 self.on_new_socket();
                 let mut effects = match &self.session.auth {
                     Some(auth) => vec![Effect::PersistAuth(auth.clone())],
@@ -457,7 +511,10 @@ impl Driver {
                 };
                 match bridge_x25519 {
                     Some(pubkey) => effects.extend(self.begin_e2ee(pubkey)),
-                    None => effects.push(Effect::RequestModels),
+                    None => {
+                        effects.push(Effect::RequestModels);
+                        effects.push(Effect::RequestCommands);
+                    }
                 }
                 effects
             }
@@ -588,6 +645,10 @@ impl Driver {
                 self.session.current_model = current;
                 Vec::new()
             }
+            AgentMsg::CommandsList { commands } => {
+                self.session.commands = commands;
+                Vec::new()
+            }
             AgentMsg::ActionOk { action, data } => {
                 match action.as_str() {
                     "thinking_set" => {
@@ -613,8 +674,9 @@ impl Driver {
             AgentMsg::KeyExchangeOk => {
                 self.e2ee.awaiting_ok = false;
                 self.session.sealed = true;
-                // Only now is the channel fully up: request the model list.
-                vec![Effect::RequestModels]
+                // Only now is the channel fully up: request the model and
+                // slash-command lists.
+                vec![Effect::RequestModels, Effect::RequestCommands]
             }
             AgentMsg::Error { code, message } => {
                 self.session.last_error = Some(format!("{code}: {message}"));
@@ -657,6 +719,28 @@ pub fn auto_join_room(
         [only] => Some((*only).to_string()),
         _ => None,
     }
+}
+
+/// Case-insensitive substring filter on command names — the modal
+/// dropdown autocompletes while the user types. Matches the FIRST token
+/// only (a leading `/` is ignored), so a half-typed command line with
+/// args ("/rev please") still filters down to `/review:1`.
+pub fn filter_commands(commands: &[WireCommand], query: &str) -> Vec<WireCommand> {
+    let q = query
+        .trim()
+        .trim_start_matches('/')
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_lowercase();
+    if q.is_empty() {
+        return commands.to_vec();
+    }
+    commands
+        .iter()
+        .filter(|c| c.name.to_lowercase().contains(&q))
+        .cloned()
+        .collect()
 }
 
 /// Rebuild the transcript from a `session_history` replay — full
@@ -1139,6 +1223,116 @@ mod tests {
         ));
         assert_eq!(d.session.models.len(), 1);
         assert_eq!(d.session.current_model.as_deref(), Some("anthropic/claude"));
+    }
+
+    #[test]
+    fn commands_list_populates_state() {
+        let mut d = Driver::new();
+        d.handle_text(&bridge_frame(
+            "cm1",
+            None,
+            &json!({"type":"commands_list","commands":[
+                {"name":"review:1","description":"Review a file","source":"extension"},
+                {"name":"deploy","source":"prompt"}
+            ]}),
+            None,
+        ));
+        assert_eq!(d.session.commands.len(), 2);
+        assert_eq!(d.session.commands[0].name, "review:1");
+        assert_eq!(
+            d.session.commands[0].description.as_deref(),
+            Some("Review a file")
+        );
+        assert_eq!(d.session.commands[1].source, "prompt");
+    }
+
+    #[test]
+    fn run_command_builds_frame_and_records_turn() {
+        let mut d = Driver::new();
+        let frame = d
+            .send_run_command("/review:1 please look")
+            .unwrap()
+            .unwrap();
+        let body = pitether_protocol::decode_frame(&frame)
+            .unwrap()
+            .as_msg()
+            .unwrap();
+        assert_eq!(body.to, To::Bridge);
+        assert_eq!(body.ct["action"], "run_command");
+        assert_eq!(body.ct["text"], "/review:1 please look");
+        // The turn is pre-recorded under the envelope id, so streamed
+        // events (in_reply_to = that id) attach to it.
+        assert_eq!(d.session.turns.len(), 1);
+        assert_eq!(d.session.turns[0].user_text, "/review:1 please look");
+        assert_eq!(d.session.turns[0].id, body.id);
+        d.handle_text(&bridge_frame(
+            "e1",
+            Some(&body.id),
+            &chunk("Working…"),
+            None,
+        ));
+        assert_eq!(d.session.turns.len(), 1);
+        assert_eq!(d.session.turns[0].assistant, "Working…");
+        // Empty input sends nothing.
+        assert!(d.send_run_command("   ").unwrap().is_none());
+    }
+
+    #[test]
+    fn run_command_error_surfaces_via_last_error() {
+        let mut d = Driver::new();
+        d.send_run_command("/nope").unwrap();
+        d.handle_text(&bridge_frame(
+            "r1",
+            None,
+            &json!({"type":"action_error","action":"run_command","message":"unknown command: /nope"}),
+            None,
+        ));
+        assert_eq!(
+            d.session.last_error.as_deref(),
+            Some("unknown command: /nope")
+        );
+    }
+
+    #[test]
+    fn key_exchange_ok_requests_models_and_commands() {
+        let mut d = Driver::new();
+        let effects = d.handle_text(&bridge_frame(
+            "k",
+            None,
+            &json!({"type":"key_exchange_ok"}),
+            None,
+        ));
+        assert!(d.session.sealed);
+        assert!(effects.contains(&Effect::RequestModels));
+        assert!(effects.contains(&Effect::RequestCommands));
+    }
+
+    #[test]
+    fn filter_commands_substring_case_insensitive() {
+        let cmds = vec![
+            WireCommand {
+                name: "review:1".into(),
+                description: None,
+                source: "extension".into(),
+            },
+            WireCommand {
+                name: "deploy".into(),
+                description: None,
+                source: "prompt".into(),
+            },
+            WireCommand {
+                name: "skill:foo".into(),
+                description: None,
+                source: "skill".into(),
+            },
+        ];
+        assert_eq!(filter_commands(&cmds, "").len(), 3);
+        assert_eq!(filter_commands(&cmds, "rev").len(), 1);
+        assert_eq!(filter_commands(&cmds, "/DE")[0].name, "deploy");
+        assert_eq!(filter_commands(&cmds, "skill:")[0].name, "skill:foo");
+        // First-token matching: args in the query don't break the filter.
+        assert_eq!(filter_commands(&cmds, "/rev please look").len(), 1);
+        assert!(filter_commands(&cmds, "zzz").is_empty());
     }
 
     #[test]

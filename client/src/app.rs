@@ -7,6 +7,9 @@ use std::rc::Rc;
 use std::sync::OnceLock;
 
 use leptos::prelude::*;
+// Typed HTML element markers for `NodeRef<_>` (the underlying widget type
+// is web_sys::HtmlInputElement / HtmlTextAreaElement).
+use leptos::tachys::html::element::{Input, Textarea};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 use web_sys::{HtmlInputElement, Notification, NotificationOptions, WebSocket};
@@ -355,7 +358,28 @@ fn apply_effects(effects: Vec<Effect>) {
                     send_on_socket(frame);
                 }
             }
+            Effect::RequestCommands => {
+                if let Some(frame) =
+                    driver_mut(|d| d.send_action(Action::ListCommands).ok().flatten())
+                {
+                    send_on_socket(frame);
+                }
+            }
         }
+    }
+}
+
+/// Dispatch composer text through the right path: a leading `/` is a
+/// slash command (bridge `run_command` → Pi's command path, never plain
+/// text to the LLM); anything else is a normal user message.
+fn dispatch_composer_text(text: &str) {
+    let frame = if text.starts_with('/') {
+        driver_mut(|d| d.send_run_command(text).ok().flatten())
+    } else {
+        driver_mut(|d| d.send_user_message(text, Vec::new()).ok().flatten())
+    };
+    if let Some(frame) = frame {
+        send_on_socket(frame);
     }
 }
 
@@ -600,6 +624,8 @@ fn ChatView() -> impl IntoView {
     let input = RwSignal::new(String::new());
     // Pending image attachments: (name, mime, base64).
     let attachments: RwSignal<Vec<(String, String, String)>> = RwSignal::new(Vec::new());
+    let modal_open = RwSignal::new(false);
+    let textarea_ref: NodeRef<Textarea> = NodeRef::new();
 
     let on_send = move |ev: web_sys::SubmitEvent| {
         ev.prevent_default();
@@ -612,7 +638,19 @@ fn ChatView() -> impl IntoView {
         if text.is_empty() && images.is_empty() {
             return;
         }
-        if let Some(frame) =
+        if text.starts_with('/') {
+            // Slash command: dispatch via the bridge's run_command path.
+            // Attachments have no meaning on a command line — say so
+            // instead of silently dropping them (or leaking the text).
+            if !images.is_empty() {
+                driver().update(|d| {
+                    d.session.last_error =
+                        Some("slash commands cannot carry attachments".to_string())
+                });
+                return;
+            }
+            dispatch_composer_text(&text);
+        } else if let Some(frame) =
             driver_mut(|d| d.send_user_message(&text, images.clone()).ok().flatten())
         {
             send_on_socket(frame);
@@ -628,11 +666,7 @@ fn ChatView() -> impl IntoView {
             if text.is_empty() {
                 return;
             }
-            if let Some(frame) =
-                driver_mut(|d| d.send_user_message(&text, Vec::new()).ok().flatten())
-            {
-                send_on_socket(frame);
-            }
+            dispatch_composer_text(&text);
             input.set(String::new());
             attachments.set(Vec::new());
         }
@@ -646,15 +680,232 @@ fn ChatView() -> impl IntoView {
             <form class="composer" on:submit=on_send>
                 <AttachRow attachments=attachments.clone() />
                 <textarea
+                    node_ref=textarea_ref
                     rows=2
                     placeholder="Message Pi… (Enter to send, Shift+Enter for newline)"
                     prop:value=move || input.get()
                     on:input=move |ev| input.set(event_target_value(&ev))
                     on:keydown=on_keydown
                 />
-                <button type="submit">"Send"</button>
+                <div class="composer-row">
+                    <button
+                        type="button"
+                        class="slash"
+                        title="Slash commands"
+                        on:click=move |_| modal_open.set(true)
+                    >
+                        "/"
+                    </button>
+                    <button type="submit">"Send"</button>
+                </div>
             </form>
+            <CommandModal
+                open=modal_open
+                input=input
+                textarea_ref=textarea_ref
+            />
         </main>
+    }
+}
+
+/// Slash-command picker: a small modal with an autocompleting input.
+/// Selecting a command inserts it into the main composer (so args can be
+/// appended and sent — composer sends starting with `/` go through the
+/// bridge's run_command path); the Run button dispatches the whole line
+/// immediately. The command list is re-requested on every open (commands
+/// change with session/skills).
+#[component]
+fn CommandModal(
+    open: RwSignal<bool>,
+    input: RwSignal<String>,
+    textarea_ref: NodeRef<Textarea>,
+) -> impl IntoView {
+    let query = RwSignal::new(String::new());
+    let selected = RwSignal::new(0usize);
+    let query_ref: NodeRef<Input> = NodeRef::new();
+
+    // On open: refresh the list, reset the query, focus the input.
+    leptos::prelude::Effect::new(move |prev: Option<bool>| {
+        let now = open.get();
+        if now && prev != Some(true) {
+            if let Some(frame) = driver_mut(|d| d.send_action(Action::ListCommands).ok().flatten())
+            {
+                send_on_socket(frame);
+            }
+            query.set(String::new());
+            selected.set(0);
+        }
+        if now && let Some(el) = query_ref.get() {
+            let _ = el.focus();
+        }
+        now
+    });
+
+    let close = move || open.set(false);
+
+    let on_input = move |ev: web_sys::Event| {
+        query.set(event_target_value(&ev));
+        selected.set(0);
+    };
+
+    let on_keydown = move |ev: web_sys::KeyboardEvent| {
+        match ev.key().as_str() {
+            "Escape" => {
+                ev.prevent_default();
+                close();
+            }
+            "ArrowDown" | "ArrowUp" => {
+                ev.prevent_default();
+                let n = driver().with(|d| {
+                    crate::state::filter_commands(&d.session.commands, &query.get()).len()
+                });
+                if n == 0 {
+                    return;
+                }
+                if ev.key() == "ArrowDown" {
+                    selected.update(|i| *i = (*i + 1).min(n - 1));
+                } else {
+                    selected.update(|i| *i = i.saturating_sub(1));
+                }
+            }
+            "Enter" => {
+                ev.prevent_default();
+                let cmds = driver()
+                    .with(|d| crate::state::filter_commands(&d.session.commands, &query.get()));
+                if let Some(cmd) = cmds.get(selected.get()) {
+                    // Insert into the composer; the user appends args.
+                    input.set(format!("/{} ", cmd.name));
+                    close();
+                    if let Some(el) = textarea_ref.get() {
+                        let _ = el.focus();
+                    }
+                } else {
+                    let text = query.get().trim().to_string();
+                    let name = text
+                        .trim_start_matches('/')
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or_default()
+                        .to_string();
+                    let exact = !name.is_empty()
+                        && driver().with(|d| d.session.commands.iter().any(|c| c.name == name));
+                    if exact {
+                        // Complete command line: run it right away.
+                        if let Some(frame) =
+                            driver_mut(|d| d.send_run_command(&text).ok().flatten())
+                        {
+                            send_on_socket(frame);
+                        }
+                        close();
+                    }
+                }
+            }
+            _ => {}
+        }
+    };
+
+    let on_run = move |_| {
+        let text = query.get().trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        if let Some(frame) = driver_mut(|d| d.send_run_command(&text).ok().flatten()) {
+            send_on_socket(frame);
+        }
+        close();
+    };
+
+    view! {
+        {move || {
+            if !open.get() {
+                return ().into_any();
+            }
+            let cmds = driver().with(|d| {
+                crate::state::filter_commands(&d.session.commands, &query.get())
+            });
+            let sel = selected.get().min(cmds.len().saturating_sub(1));
+            // Run affordance: enabled when the first token names a known
+            // command exactly (args may follow).
+            let first = query
+                .get()
+                .trim()
+                .trim_start_matches('/')
+                .split_whitespace()
+                .next()
+                .unwrap_or_default()
+                .to_string();
+            let runnable = !first.is_empty()
+                && driver().with(|d| d.session.commands.iter().any(|c| c.name == first));
+            view! {
+                <div class="modal-overlay">
+                    <div class="modal" role="dialog" aria-label="Slash commands">
+                        <input
+                            node_ref=query_ref
+                            type="text"
+                            placeholder="/command name…"
+                            prop:value=move || query.get()
+                            on:input=on_input
+                            on:keydown=on_keydown
+                        />
+                        <div class="cmd-list">
+                            {if cmds.is_empty() {
+                                Some(view! { <div class="cmd-empty">"no matching commands"</div> })
+                            } else {
+                                None
+                            }}
+                            {cmds
+                                .into_iter()
+                                .enumerate()
+                                .map(|(i, c)| {
+                                    let cls = if i == sel { "cmd-row sel" } else { "cmd-row" };
+                                    let name = c.name.clone();
+                                    let insert = move |input: RwSignal<String>,
+                                                      textarea_ref: NodeRef<Textarea>,
+                                                      open: RwSignal<bool>,
+                                                      name: String| {
+                                        input.set(format!("/{name} "));
+                                        open.set(false);
+                                        if let Some(el) = textarea_ref.get() {
+                                            let _ = el.focus();
+                                        }
+                                    };
+                                    let input2 = input;
+                                    let textarea_ref2 = textarea_ref;
+                                    view! {
+                                        <div
+                                            class=cls
+                                            on:click=move |_| {
+                                                insert(input2, textarea_ref2, open, name.clone());
+                                            }
+                                        >
+                                            <span class="cmd-name">{format!("/{name}")}</span>
+                                            {c.description.clone().map(|desc| view! {
+                                                <span class="cmd-desc">{desc}</span>
+                                            })}
+                                            <span class="cmd-source">{c.source.clone()}</span>
+                                        </div>
+                                    }
+                                })
+                                .collect_view()}
+                        </div>
+                        <div class="modal-actions">
+                            <button
+                                type="button"
+                                class="run"
+                                disabled=!runnable
+                                on:click=on_run
+                            >
+                                "Run"
+                            </button>
+                            <button type="button" on:click=move |_| close()>
+                                "Cancel"
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            }
+            .into_any()
+        }}
     }
 }
 
