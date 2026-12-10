@@ -64,6 +64,12 @@ struct RoomState {
     bridge: Option<(String, Slot)>,
     /// X25519 pubkey offered by the live bridge (for E2EE vouching).
     bridge_x25519: Option<String>,
+    /// Unix seconds when the live bridge connected (recency for the room
+    /// listing while a bridge is up).
+    bridge_connected_at: Option<i64>,
+    /// Unix seconds when the last bridge disconnected (recency for the
+    /// room listing while the room is offline).
+    last_offline_at: Option<i64>,
     /// Authenticated client connections: client_id -> (user, slot).
     clients: HashMap<String, (String, Slot)>,
 }
@@ -73,6 +79,8 @@ impl RoomState {
         Self {
             bridge: None,
             bridge_x25519: None,
+            bridge_connected_at: None,
+            last_offline_at: None,
             clients: HashMap::new(),
         }
     }
@@ -132,6 +140,7 @@ impl Relay {
         }
         state.bridge = Some((conn_id, slot));
         state.bridge_x25519 = x25519;
+        state.bridge_connected_at = Some(chrono::Utc::now().timestamp());
         Ok(())
     }
 
@@ -146,6 +155,8 @@ impl Relay {
         {
             state.bridge = None;
             state.bridge_x25519 = None;
+            state.bridge_connected_at = None;
+            state.last_offline_at = Some(chrono::Utc::now().timestamp());
         }
     }
 
@@ -267,10 +278,21 @@ impl Relay {
             .into_iter()
             .map(|name| {
                 let state = rooms.get(name);
+                let last_seen = state
+                    .map(|s| {
+                        let ts = if s.bridge.is_some() {
+                            s.bridge_connected_at
+                        } else {
+                            s.last_offline_at
+                        };
+                        ts.unwrap_or(0).max(0) as u64
+                    })
+                    .unwrap_or(0);
                 pitether_protocol::frames::RoomInfo {
                     name: name.clone(),
                     has_bridge: state.map(|s| s.bridge.is_some()).unwrap_or(false),
                     bridge_x25519: state.and_then(|s| s.bridge_x25519.clone()),
+                    last_seen,
                 }
             })
             .collect()
@@ -494,5 +516,73 @@ mod tests {
         assert_eq!(listing.len(), 1);
         assert_eq!(listing[0].name, "default");
         assert!(!listing[0].has_bridge);
+        assert_eq!(listing[0].last_seen, 0, "a room that never had a bridge");
+    }
+
+    #[tokio::test]
+    async fn rooms_carry_recency_timestamps() {
+        let dir = tempfile::tempdir().unwrap();
+        let relay = Arc::new(
+            Relay::new(Config {
+                bind: "127.0.0.1:0".parse().unwrap(),
+                data_dir: dir.path().to_path_buf(),
+                default_room: "default".into(),
+            })
+            .unwrap(),
+        );
+        let slot = || Slot {
+            tx: {
+                let (tx, rx) = mpsc::channel::<Message>(4);
+                std::mem::forget(rx);
+                tx
+            },
+        };
+
+        // Before any bridge: 0.
+        let before = chrono::Utc::now().timestamp() as u64;
+        let listing = relay.list_rooms().await;
+        assert_eq!(listing[0].last_seen, 0);
+
+        // Register stamps the connect time as `last_seen` while live.
+        relay
+            .register_bridge("default", "b1".into(), slot(), None)
+            .await
+            .unwrap();
+        let listing = relay.list_rooms().await;
+        let d = listing.iter().find(|r| r.name == "default").unwrap();
+        assert!(d.has_bridge);
+        assert!(
+            d.last_seen >= before && d.last_seen <= chrono::Utc::now().timestamp() as u64,
+            "live room must report its connect time, got {}",
+            d.last_seen
+        );
+
+        // Unregister (matching conn id) stamps the disconnect time and the
+        // room keeps that recency while offline.
+        relay.unregister_bridge("default", "b1").await;
+        let listing = relay.list_rooms().await;
+        let d = listing.iter().find(|r| r.name == "default").unwrap();
+        assert!(!d.has_bridge);
+        assert!(
+            d.last_seen >= before && d.last_seen <= chrono::Utc::now().timestamp() as u64,
+            "offline room must report its last disconnect time, got {}",
+            d.last_seen
+        );
+        let offline_ts = d.last_seen;
+
+        // A stale conn id must NOT clear the slot or re-stamp recency.
+        relay.unregister_bridge("default", "imposter").await;
+        let listing = relay.list_rooms().await;
+        let d = listing.iter().find(|r| r.name == "default").unwrap();
+        assert_eq!(d.last_seen, offline_ts);
+
+        // A brand-new room that never had a bridge reports 0 even after
+        // another room went offline.
+        relay
+            .register_client("never", "c1".into(), "kev".into(), slot())
+            .await;
+        let listing = relay.list_rooms().await;
+        let n = listing.iter().find(|r| r.name == "never").unwrap();
+        assert!(!n.has_bridge && n.last_seen == 0);
     }
 }
