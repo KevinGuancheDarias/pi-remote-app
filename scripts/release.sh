@@ -98,14 +98,29 @@ if [ "$VERIFY" = 1 ]; then
   echo "verification passed"
 fi
 
+# Rename the changelog's [Unreleased] header to the released version and
+# open a fresh dev section for the next cycle (no-op if already renamed).
+update_changelog() {
+  local v="$1" next="$2"
+  if grep -q '^## \[Unreleased\]' CHANGELOG.md; then
+    run "sed -i 's/^## \[Unreleased\].*/## [$v] - $(date +%F)/' CHANGELOG.md"
+    run "sed -i '/^## \[$v\]/i ## [Unreleased] — $next (development)\n' CHANGELOG.md"
+    run "git add CHANGELOG.md"
+  else
+    echo "  note: no [Unreleased] header in CHANGELOG.md; skipped"
+  fi
+}
+
 CUR="$(current_version)"
 if [ "$CUR" != "$VERSION" ]; then
   echo "bumping manifests to $VERSION"
   bump_versions "$VERSION"
+  update_changelog "$VERSION" "$NEXT"
   run "git add Cargo.toml Cargo.lock client/Cargo.toml bridge/package.json bridge/package-lock.json"
   run "git commit -q -m 'chore: release $VERSION'"
 else
   echo "manifests already at $VERSION; tagging as-is"
+  update_changelog "$VERSION" "$NEXT"
 fi
 
 echo "tagging v$VERSION"

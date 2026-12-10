@@ -113,6 +113,12 @@ if ever needed, is just `pi --mode rpc` with the same extension loaded inside.
   **Never bump versions by hand:** use `./scripts/release.sh X.Y.Z`, which
   verifies, tags `vX.Y.Z`, and rolls master to the next dev version
   (minor +1 by default, `--next` to override, `--dry-run` to preview).
+  **Every change must be recorded in `CHANGELOG.md`** (Keep a Changelog
+  format): add an entry under the current dev version's `## [Unreleased]`
+  header as you go — the version header always sits above all of its
+  changes. `release.sh` handles the release-time bookkeeping: it renames
+  `[Unreleased]` to the released version (with date) and opens a fresh dev
+  section, so never hand-edit version headers.
 - Rust: edition 2024, `cargo fmt` + `cargo clippy -D warnings` clean before commit.
   (Phase 0 — `cargo init`, CI, license file — not yet done; if starting it, follow
   IMPLEMENTATION_PLAN.md §3 Phase 0.)
