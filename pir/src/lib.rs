@@ -140,9 +140,10 @@ pub fn run_setup(opts: &SetupOptions) -> Result<SetupReport> {
             .bridge_source
             .clone()
             .unwrap_or_else(default_bridge_source);
-        let target = dirs::config_dir()
-            .context("no config dir")?
-            .join("pi")
+        // Pi loads extensions from ~/.pi/agent/extensions (NOT ~/.config/pi).
+        let target = dirs::home_dir()
+            .context("no home dir")?
+            .join(".pi")
             .join("agent")
             .join("extensions")
             .join("pitether");
