@@ -56,6 +56,18 @@ impl Body {
     }
 }
 
+/// One entry of a room listing (relay → client).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomInfo {
+    /// Room name (sanitized on the bridge side; the relay treats it opaquely).
+    pub name: String,
+    /// Whether a bridge session is currently live in the room.
+    pub has_bridge: bool,
+    /// Bridge X25519 pubkey while a bridge is live (E2EE re-vouching).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bridge_x25519: Option<String>,
+}
+
 /// Control-plane frames. Serialized as internally-tagged JSON objects with
 /// a `kind` discriminator.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -128,6 +140,30 @@ pub enum Control {
     /// Relay → bridge: a client connection just authenticated in the room.
     /// The bridge should (re)send `session_history` to it.
     ClientConnected { client: String },
+    /// Relay → bridge: a client just left the room (disconnect or `join_room`
+    /// elsewhere). The bridge should drop that client's sealed-session state.
+    ClientLeft { client: String },
+    /// Client → relay: ask for the list of rooms (the relay also pushes one
+    /// unprompted right after authentication).
+    ListRooms,
+    /// Relay → client: room listing. Rooms are independent sessions — a room
+    /// holds at most one bridge plus its clients (no mesh, no cross-room
+    /// routing).
+    Rooms { rooms: Vec<RoomInfo> },
+    /// Client → relay: move this connection into another room. Only valid
+    /// for authenticated clients.
+    JoinRoom { room: String },
+    /// Relay → client: `join_room` confirmed; the connection is now in
+    /// `room`. E2EE is re-negotiated per room: start a fresh key exchange
+    /// when `bridge_x25519` is present.
+    RoomJoined {
+        room: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bridge_x25519: Option<String>,
+        /// Effective protocol version in the new room.
+        #[serde(default = "crate::default_version")]
+        version: u32,
+    },
     /// Either direction: fatal error; connection is closed after sending.
     Error { code: String, message: String },
     /// Application-level keepalive (relay pings at protocol level; this is
@@ -167,6 +203,32 @@ mod tests {
                 client: "c1".into(),
                 pubkey: "pk".into(),
             },
+            Control::ClientLeft {
+                client: "c1".into(),
+            },
+            Control::ListRooms,
+            Control::Rooms {
+                rooms: vec![
+                    RoomInfo {
+                        name: "default".into(),
+                        has_bridge: true,
+                        bridge_x25519: Some("bx".into()),
+                    },
+                    RoomInfo {
+                        name: "work/foo".into(),
+                        has_bridge: false,
+                        bridge_x25519: None,
+                    },
+                ],
+            },
+            Control::JoinRoom {
+                room: "work/foo".into(),
+            },
+            Control::RoomJoined {
+                room: "work/foo".into(),
+                bridge_x25519: Some("bx".into()),
+                version: 2,
+            },
             Control::Error {
                 code: "auth_failed".into(),
                 message: "nope".into(),
@@ -177,6 +239,23 @@ mod tests {
             let back: Control = serde_json::from_str(&json).unwrap();
             assert_eq!(f, back);
         }
+    }
+
+    #[test]
+    fn new_frames_deserialize_from_minimal_json() {
+        // Additive compatibility: older peers omit optional fields.
+        let c: Control = serde_json::from_str(
+            r#"{"kind":"rooms","rooms":[{"name":"default","has_bridge":true}]}"#,
+        )
+        .unwrap();
+        assert!(
+            matches!(c, Control::Rooms { rooms } if rooms.len() == 1 && rooms[0].bridge_x25519.is_none())
+        );
+        let c: Control =
+            serde_json::from_str(r#"{"kind":"room_joined","room":"default"}"#).unwrap();
+        assert!(matches!(c, Control::RoomJoined { version, .. } if version == crate::PROTOCOL_V2));
+        let c: Control = serde_json::from_str(r#"{"kind":"list_rooms"}"#).unwrap();
+        assert_eq!(c, Control::ListRooms);
     }
 
     #[test]
