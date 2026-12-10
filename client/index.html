@@ -127,6 +127,18 @@
       .tool .diff .del { color: var(--err); display: block; background: #331c1e; }
       .tool .diff .ctx { color: var(--muted); display: block; }
 
+      .thinking {
+        background: var(--panel); border: 1px solid #30363d;
+        border-radius: 8px; padding: 6px 10px; font-size: 13px;
+      }
+      .thinking-header { color: var(--muted); cursor: pointer; user-select: none; }
+      .thinking-body {
+        margin-top: 6px; padding-left: 10px;
+        border-left: 2px solid #30363d;
+        color: var(--muted); font-style: italic;
+        white-space: pre-wrap; word-break: break-word; cursor: pointer;
+      }
+
       .busybar { padding: 4px 12px; color: var(--muted); font-size: 13px; display: flex; gap: 8px; align-items: center; }
       .spinner {
         width: 12px; height: 12px; border-radius: 50%;

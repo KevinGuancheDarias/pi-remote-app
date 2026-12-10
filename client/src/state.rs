@@ -52,6 +52,8 @@ pub struct Turn {
     pub id: String,
     pub user_text: String,
     pub images: Vec<WireImage>,
+    /// Streamed thinking text (display-only; empty = the turn had none).
+    pub thinking: String,
     pub assistant: String,
     pub tool_calls: Vec<ToolCall>,
     pub done: bool,
@@ -82,6 +84,10 @@ pub struct Session {
     /// connected session, refreshed on connect and every modal open.
     pub commands: Vec<WireCommand>,
     pub thinking_level: Option<String>,
+    /// Default expansion state for thinking blocks (`!hideThinkingBlock`
+    /// from the bridge's `thinking_config`). Only the INITIAL state: every
+    /// block stays toggleable. `false` until the config frame arrives.
+    pub thinking_default_expanded: bool,
     /// True once this connection's key exchange completed (outbound sealed).
     pub sealed: bool,
     /// Room listing pushed by the relay (after auth and on demand).
@@ -160,6 +166,7 @@ impl Session {
             id,
             user_text: String::new(),
             images: Vec::new(),
+            thinking: String::new(),
             assistant: String::new(),
             tool_calls: Vec::new(),
             done: false,
@@ -340,6 +347,7 @@ impl Driver {
             id: turn_id,
             user_text: text.to_string(),
             images: images.clone(),
+            thinking: String::new(),
             assistant: String::new(),
             tool_calls: Vec::new(),
             done: false,
@@ -376,6 +384,7 @@ impl Driver {
             id,
             user_text: text.to_string(),
             images: Vec::new(),
+            thinking: String::new(),
             assistant: String::new(),
             tool_calls: Vec::new(),
             done: false,
@@ -598,6 +607,18 @@ impl Driver {
                     .push_str(&delta);
                 Vec::new()
             }
+            AgentMsg::ThinkingChunk { delta } => {
+                // Display-only: append to the current turn's thinking text,
+                // same correlation rules as AgentChunk.
+                self.session.turn_for(in_reply_to).thinking.push_str(&delta);
+                Vec::new()
+            }
+            AgentMsg::ThinkingConfig { default_expanded } => {
+                // Sets the INITIAL expansion state for future thinking
+                // blocks only; already-rendered blocks are untouched.
+                self.session.thinking_default_expanded = default_expanded;
+                Vec::new()
+            }
             AgentMsg::ToolRequest {
                 tool_call_id,
                 tool,
@@ -784,11 +805,26 @@ pub fn apply_history(session: &mut Session, events: &[HistoryEvent]) {
                     id: ev.in_reply_to.clone().unwrap_or_default(),
                     user_text: text,
                     images: Vec::new(),
+                    thinking: String::new(),
                     assistant: String::new(),
                     tool_calls: Vec::new(),
                     done: true,
                     aborted: false,
                 });
+            }
+            "thinking" => {
+                // Full substitution per replayed turn: `turns` is rebuilt
+                // from scratch, so appending the (complete) recorded text
+                // here is idempotent with the live stream — and keeps every
+                // thinking block when a turn had several assistant messages.
+                let text = ev
+                    .payload
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if let Some(turn) = turns.last_mut() {
+                    turn.thinking.push_str(text);
+                }
             }
             "agent_message" => {
                 let delta = ev
@@ -964,6 +1000,10 @@ mod tests {
         json!({"type": "agent_chunk", "delta": delta})
     }
 
+    fn thinking_chunk(delta: &str) -> Value {
+        json!({"type": "thinking_chunk", "delta": delta})
+    }
+
     #[test]
     fn backoff_schedule() {
         assert_eq!(backoff_delay(0).as_secs(), 1);
@@ -1059,6 +1099,141 @@ mod tests {
             None,
         ));
         assert_eq!(d.session.thinking_level.as_deref(), Some("off"));
+    }
+
+    #[test]
+    fn thinking_chunks_accumulate_and_interleave_with_text_and_tools() {
+        let mut d = Driver::new();
+        let frame = d.send_user_message("q", vec![]).unwrap().unwrap();
+        let turn_id = pitether_protocol::decode_frame(&frame)
+            .unwrap()
+            .as_msg()
+            .unwrap()
+            .id;
+        // Thinking streams first, then text, then a tool call, then more
+        // thinking/text for the same turn — all on the same correlation id
+        // (fallback: last open turn).
+        d.handle_text(&bridge_frame(
+            "k1",
+            Some(&turn_id),
+            &thinking_chunk("let me "),
+            None,
+        ));
+        d.handle_text(&bridge_frame("k2", None, &chunk("answer"), None));
+        d.handle_text(&bridge_frame(
+            "k3",
+            None,
+            &json!({"type":"tool_request","tool_call_id":"tc1","tool":"bash","args":{}}),
+            None,
+        ));
+        d.handle_text(&bridge_frame("k4", None, &thinking_chunk("now done"), None));
+        let turn = &d.session.turns[0];
+        assert_eq!(turn.thinking, "let me now done");
+        assert_eq!(turn.assistant, "answer");
+        assert_eq!(turn.tool_calls.len(), 1);
+        // A done turn closes correlation; a fresh thinking chunk without an
+        // id lands on the newest open turn (none here: new turn).
+        d.handle_text(&bridge_frame(
+            "k5",
+            None,
+            &json!({"type":"agent_done","aborted":false}),
+            None,
+        ));
+        d.handle_text(&bridge_frame("k6", None, &thinking_chunk("late"), None));
+        assert_eq!(d.session.turns.len(), 2);
+        assert_eq!(d.session.turns[1].thinking, "late");
+    }
+
+    #[test]
+    fn thinking_config_stores_default_expanded() {
+        let mut d = Driver::new();
+        // Default before the config frame arrives: collapsed.
+        assert!(!d.session.thinking_default_expanded);
+        d.handle_text(&bridge_frame(
+            "c1",
+            None,
+            &json!({"type":"thinking_config","default_expanded":true}),
+            None,
+        ));
+        assert!(d.session.thinking_default_expanded);
+        // hideThinkingBlock=true on the owner's Pi -> start collapsed.
+        d.handle_text(&bridge_frame(
+            "c2",
+            None,
+            &json!({"type":"thinking_config","default_expanded":false}),
+            None,
+        ));
+        assert!(!d.session.thinking_default_expanded);
+    }
+
+    #[test]
+    fn history_replay_restores_thinking_and_is_idempotent() {
+        let mut d = Driver::new();
+        // Live state first (partially streamed), then a full replay must
+        // substitute it — never duplicate it.
+        d.send_user_message("q", vec![]).unwrap();
+        d.handle_text(&bridge_frame("h0", None, &thinking_chunk("partial"), None));
+        let events = vec![
+            HistoryEvent {
+                kind: "user_message".into(),
+                in_reply_to: Some("m1".into()),
+                payload: json!({"type":"action_ok","action":"user_echo","data":{"text":"q"}}),
+            },
+            HistoryEvent {
+                kind: "thinking".into(),
+                in_reply_to: Some("m1".into()),
+                payload: json!({"type":"thinking","text":"full thought"}),
+            },
+            HistoryEvent {
+                kind: "agent_message".into(),
+                in_reply_to: Some("m1".into()),
+                payload: chunk("answer"),
+            },
+        ];
+        let frame = bridge_frame(
+            "h1",
+            None,
+            &json!({"type":"session_history","events":events,"truncated":false}),
+            None,
+        );
+        d.handle_text(&frame);
+        assert_eq!(d.session.turns.len(), 1);
+        assert_eq!(d.session.turns[0].thinking, "full thought");
+        assert_eq!(d.session.turns[0].assistant, "answer");
+        // Replaying the same history again substitutes, not appends.
+        d.handle_text(&frame);
+        assert_eq!(d.session.turns[0].thinking, "full thought");
+        assert_eq!(d.session.turns[0].assistant, "answer");
+    }
+
+    #[test]
+    fn room_switch_drops_streamed_thinking() {
+        let mut d = Driver::new();
+        d.session.auth = Some(AuthInfo {
+            token: "tok".into(),
+            user: "kev".into(),
+            device_id: "dev".into(),
+            room: "default".into(),
+        });
+        d.send_user_message("q", vec![]).unwrap();
+        d.handle_text(&bridge_frame(
+            "s1",
+            None,
+            &thinking_chunk("secret musing"),
+            None,
+        ));
+        assert_eq!(d.session.turns[0].thinking, "secret musing");
+        let joined = Frame::control(&Control::RoomJoined {
+            room: "other".into(),
+            bridge_x25519: None,
+            version: 1,
+        })
+        .unwrap();
+        d.handle_text(&pitether_protocol::encode_frame(&joined).unwrap());
+        assert!(
+            d.session.turns.is_empty(),
+            "fresh room replays its own history"
+        );
     }
 
     #[test]

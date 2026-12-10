@@ -1228,13 +1228,17 @@ fn TurnList() -> impl IntoView {
 
     view! {
         <div class="turns">
-            {move || {
-                driver()
-                    .with(|d| d.session.turns.clone())
-                    .into_iter()
-                    .map(|turn| view! { <TurnCard turn=turn /> })
-                    .collect_view()
-            }}
+            // Keyed on the turn id so a TurnCard instance (and its local
+            // thinking-block expansion signal) survives streaming updates;
+            // the card re-reads its turn reactively from the driver.
+            <For
+                each=move || driver().with(|d| d.session.turns.clone())
+                key=|turn: &crate::state::Turn| turn.id.clone()
+                children=|turn: crate::state::Turn| {
+                    let turn_id = turn.id;
+                    view! { <TurnCard turn_id=turn_id /> }
+                }
+            />
         </div>
     }
 }
@@ -1248,28 +1252,60 @@ fn scroll_to_bottom() {
 }
 
 #[component]
-fn TurnCard(turn: crate::state::Turn) -> impl IntoView {
-    let user = turn.user_text.clone();
-    let n_images = turn.images.len();
-    let assistant = turn.assistant.clone();
-    let tool_calls = turn.tool_calls.clone();
-    let aborted = turn.aborted;
-    let markdown = move || crate::state::render_markdown(&assistant);
+fn TurnCard(turn_id: String) -> impl IntoView {
+    // Per-view expansion state for this turn's thinking block: initialized
+    // ONCE from the bridge's thinking_config default (the owner's Pi
+    // hideThinkingBlock), never persisted — clicking toggles either way.
+    let default_expanded = driver().with_untracked(|d| d.session.thinking_default_expanded);
+    let (thinking_open, set_thinking_open) = signal(default_expanded);
+    let toggle_thinking = move |_| set_thinking_open.update(|v| *v = !*v);
 
     view! {
         <section class="turn">
-            <div class="msg user">
-                <p>{user}</p>
-                {if n_images > 0 { Some(view! { <p class="hint">{format!("{} image(s)", n_images)}</p> }) } else { None}}
-            </div>
-            {tool_calls
-                .into_iter()
-                .map(|tc| view! { <ToolCallCard tc=tc /> })
-                .collect_view()}
-            <div class="msg assistant">
-                <div inner_html=markdown />
-                {if aborted { Some(view! { <p class="hint">"(aborted)"</p> }) } else { None}}
-            </div>
+            {move || {
+                // Reactive read: the card re-renders as its turn updates,
+                // while the component instance (and `thinking_open`) stays
+                // alive because TurnList keys its For on the turn id.
+                let Some(turn) = driver()
+                    .with(|d| d.session.turns.iter().find(|t| t.id == turn_id).cloned())
+                else {
+                    return ().into_any();
+                };
+                let user = turn.user_text.clone();
+                let n_images = turn.images.len();
+                let assistant = turn.assistant.clone();
+                let tool_calls = turn.tool_calls.clone();
+                let aborted = turn.aborted;
+                let thinking = turn.thinking.clone();
+                let markdown = move || crate::state::render_markdown(&assistant);
+                view! {
+                    <>
+                    <div class="msg user">
+                        <p>{user}</p>
+                        {if n_images > 0 { Some(view! { <p class="hint">{format!("{} image(s)", n_images)}</p> }) } else { None}}
+                    </div>
+                    {(!thinking.is_empty()).then(|| view! {
+                        <div class="thinking">
+                            <div class="thinking-header" on:click=toggle_thinking>
+                                {if thinking_open.get() { "▾ Thinking..." } else { "▸ Thinking..." }}
+                            </div>
+                            {thinking_open.get().then(|| view! {
+                                <div class="thinking-body" on:click=toggle_thinking>{thinking.clone()}</div>
+                            })}
+                        </div>
+                    })}
+                    {tool_calls
+                        .into_iter()
+                        .map(|tc| view! { <ToolCallCard tc=tc /> })
+                        .collect_view()}
+                    <div class="msg assistant">
+                        <div inner_html=markdown />
+                        {if aborted { Some(view! { <p class="hint">"(aborted)"</p> }) } else { None}}
+                    </div>
+                    </>
+                }
+                .into_any()
+            }}
         </section>
     }
 }
