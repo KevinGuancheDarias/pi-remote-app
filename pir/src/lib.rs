@@ -32,7 +32,9 @@ pub fn default_bridge_config_path() -> PathBuf {
 pub struct SetupOptions {
     pub data_dir: Option<PathBuf>,
     pub bind: String,
-    pub room: String,
+    /// Explicit room name; `None` omits the field from bridge.json so the
+    /// bridge derives a per-working-directory room (multi-instance support).
+    pub room: Option<String>,
     /// Skip prompts (tests / automation). Password required with these.
     pub non_interactive: bool,
     pub username: Option<String>,
@@ -52,6 +54,8 @@ pub struct SetupReport {
     pub bridge_config_path: PathBuf,
     pub bridge_pubkey: String,
     pub installed_bridge_to: Option<PathBuf>,
+    /// The room written into bridge.json, if one was pinned explicitly.
+    pub room: Option<String>,
 }
 
 fn write_secret_file(path: &Path, contents: &str) -> Result<()> {
@@ -125,12 +129,15 @@ pub fn run_setup(opts: &SetupOptions) -> Result<SetupReport> {
         .clone()
         .unwrap_or_else(default_bridge_config_path);
     let relay_url = bridge_url_from_bind(&opts.bind);
-    let config = serde_json::json!({
+    let room = opts.room.as_ref().filter(|r| !r.is_empty()).cloned();
+    let mut config = serde_json::json!({
         "relay_url": relay_url,
-        "room": opts.room,
         "ed25519_secret_b64": signing.secret_b64(),
         "x25519_secret_b64": x25519.secret_b64(),
     });
+    if let Some(room) = &room {
+        config["room"] = serde_json::Value::String(room.clone());
+    }
     write_secret_file(&bridge_config_path, &serde_json::to_string_pretty(&config)?)
         .with_context(|| format!("writing bridge config {}", bridge_config_path.display()))?;
 
@@ -158,6 +165,7 @@ pub fn run_setup(opts: &SetupOptions) -> Result<SetupReport> {
         bridge_config_path,
         bridge_pubkey: signing.public_b64(),
         installed_bridge_to,
+        room,
     })
 }
 
@@ -255,7 +263,7 @@ mod tests {
         let report = run_setup(&SetupOptions {
             data_dir: Some(dir.path().join("data")),
             bind: "0.0.0.0:3075".into(),
-            room: "default".into(),
+            room: Some("default".into()),
             non_interactive: true,
             username: Some("kevin".into()),
             password: Some("s3cret!".into()),
@@ -281,6 +289,7 @@ mod tests {
         assert!(cfg["ed25519_secret_b64"].as_str().unwrap().len() > 20);
         assert!(cfg["x25519_secret_b64"].as_str().unwrap().len() > 20);
         assert_eq!(cfg["relay_url"].as_str().unwrap(), "ws://localhost:3075/ws");
+        assert_eq!(cfg["room"].as_str().unwrap(), "default");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -298,7 +307,7 @@ mod tests {
         let err = run_setup(&SetupOptions {
             data_dir: Some(dir.path().to_path_buf()),
             bind: "127.0.0.1:3075".into(),
-            room: "default".into(),
+            room: None,
             non_interactive: true,
             username: None,
             password: None,
@@ -308,6 +317,29 @@ mod tests {
         })
         .unwrap_err();
         assert!(err.to_string().contains("--username"));
+    }
+
+    #[test]
+    fn setup_omits_room_when_not_pinned() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("bridge.json");
+        let report = run_setup(&SetupOptions {
+            data_dir: Some(dir.path().join("data")),
+            bind: "0.0.0.0:3075".into(),
+            room: None,
+            non_interactive: true,
+            username: Some("kevin".into()),
+            password: Some("s3cret!".into()),
+            install_bridge: false,
+            bridge_source: None,
+            bridge_config_path: Some(config_path.clone()),
+        })
+        .unwrap();
+        assert!(report.room.is_none());
+        let cfg: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        // No `room` field: the bridge derives one from cwd + hostname.
+        assert!(cfg.get("room").is_none(), "got {cfg}");
     }
 
     #[test]

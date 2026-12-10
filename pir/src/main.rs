@@ -23,9 +23,11 @@ enum Command {
         /// Relay bind address written into the bridge config
         #[arg(long, default_value = "0.0.0.0:3075")]
         bind: String,
-        /// Room name
-        #[arg(long, default_value = "default")]
-        room: String,
+        /// Explicit room name. Omit to let the bridge derive one from the
+        /// machine + working directory (two Pi instances in different
+        /// project dirs then auto-separate rooms).
+        #[arg(long)]
+        room: Option<String>,
         /// Username (skips the prompt)
         #[arg(long)]
         username: Option<String>,
@@ -121,6 +123,12 @@ async fn main() -> Result<()> {
             println!("  data dir:        {}", report.data_dir.display());
             println!("  bridge config:   {}", report.bridge_config_path.display());
             println!("  bridge pubkey:   {}", report.bridge_pubkey);
+            match &report.room {
+                Some(room) => println!("  room:            {room}"),
+                None => println!(
+                    "  room:            (derived per working directory — pass --room to pin one)"
+                ),
+            }
             if let Some(target) = report.installed_bridge_to {
                 println!("  bridge installed:{}", target.display());
             }
