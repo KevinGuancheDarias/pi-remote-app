@@ -66,6 +66,12 @@ pub struct RoomInfo {
     /// Bridge X25519 pubkey while a bridge is live (E2EE re-vouching).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bridge_x25519: Option<String>,
+    /// Unix seconds marking this room's recency: when a bridge is live, the
+    /// time it connected; when offline, the time it disconnected; 0 for a
+    /// room that never had a bridge. Additive field — older peers omit it
+    /// and it defaults to 0.
+    #[serde(default)]
+    pub last_seen: u64,
 }
 
 /// Control-plane frames. Serialized as internally-tagged JSON objects with
@@ -213,11 +219,13 @@ mod tests {
                         name: "default".into(),
                         has_bridge: true,
                         bridge_x25519: Some("bx".into()),
+                        last_seen: 1_733_900_000,
                     },
                     RoomInfo {
                         name: "work/foo".into(),
                         has_bridge: false,
                         bridge_x25519: None,
+                        last_seen: 1_733_800_000,
                     },
                 ],
             },
@@ -249,7 +257,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            matches!(c, Control::Rooms { rooms } if rooms.len() == 1 && rooms[0].bridge_x25519.is_none())
+            matches!(c, Control::Rooms { rooms } if rooms.len() == 1 && rooms[0].bridge_x25519.is_none() && rooms[0].last_seen == 0)
         );
         let c: Control =
             serde_json::from_str(r#"{"kind":"room_joined","room":"default"}"#).unwrap();
