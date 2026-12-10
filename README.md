@@ -38,12 +38,24 @@ cd client && trunk build && cd ..
 
 Device management: `pir devices list`, `pir devices revoke <device_id>`.
 
+### Multiple Pi instances
+
+One relay serves many Pi instances: each bridge owns one **room**, and rooms
+are fully independent sessions (one bridge + N clients each — no cross-room
+routing, no mesh). By default the bridge derives its room from the machine
+and working directory (`hostname/project` sanitized), so a second Pi in a
+different project directory needs **zero configuration** — it simply appears
+as its own room in the PWA's room picker. Pin a room explicitly with
+`pir setup --room <name>` (older configs with `"room": "default"` keep
+working). The PWA auto-joins the sole bridged room when the default one is
+empty, so the single-Pi quickstart above is unaffected.
+
 ## Architecture
 
 | Piece | Tech | Role |
 |---|---|---|
 | **Bridge** (`bridge/`) | TypeScript (Pi extension) | Runs *inside* a live Pi session via Pi's extension API. Mirrors messages/tool activity to the relay; turns incoming prompts into agent turns (steer mid-turn, app-owned queue drained at `agent_settled`). TS by hard constraint: Pi loads extensions through jiti in Node. Zero runtime deps. |
-| **Relay** (`relay/`) | Rust (axum/tokio) | Thin WebSocket router: Ed25519 challenge-response for the bridge, user/password login issuing device-bound tokens for clients, room registry (one bridge + N clients), login-only rate limiting, JSONL audit log. Routes the opaque `ct` payload verbatim — it never parses it. |
+| **Relay** (`relay/`) | Rust (axum/tokio) | Thin WebSocket router: Ed25519 challenge-response for the bridge, user/password login issuing device-bound tokens for clients, multi-room registry (each room: one bridge + N clients; clients move between rooms with `join_room`), login-only rate limiting, JSONL audit log. Routes the opaque `ct` payload verbatim — it never parses it. |
 | **CLI** (`pir/`) | Rust | `pir setup` (account + identities + bridge install), `pir relay run`, `pir devices`. |
 | **Protocol** (`protocol/`) | Rust | Shared wire types (control frames, routing envelope, message vocabulary) and crypto (Ed25519, Argon2id, X25519/HKDF/ChaCha20-Poly1305 sealed boxes). |
 | **Client** (`client/`) | Leptos (Rust→WASM) PWA | Login, streaming markdown chat, collapsible tool calls with diff views, model/thinking pickers, compact/new/cancel, image attach, reconnect with `session_history` replay, in-page notifications. |
