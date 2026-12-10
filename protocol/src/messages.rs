@@ -39,6 +39,11 @@ pub enum Action {
     ThinkingSet { level: String },
     /// Ask for the available model list.
     ListModels,
+    /// Run a slash-command line (e.g. `"/review:1 extra args"`) through
+    /// Pi's command path — never to the LLM as plain text.
+    RunCommand { text: String },
+    /// Ask for the available slash-command list.
+    ListCommands,
 }
 
 /// Client → bridge payloads.
@@ -111,11 +116,24 @@ pub enum AgentMsg {
         models: Vec<WireModel>,
         current: Option<String>,
     },
+    /// Slash-command list response to `Action::ListCommands`.
+    CommandsList { commands: Vec<WireCommand> },
     /// Error notification.
     Error { code: String, message: String },
     /// Bridge → client: sealed-box session established (sent plaintext,
     /// once, right after the key exchange; marks the connection sealed).
     KeyExchangeOk,
+}
+
+/// One slash command (extension command, prompt template, or skill).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WireCommand {
+    /// Invokable name without the leading slash (may be suffixed, e.g. `review:1`).
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// `extension` | `prompt` | `skill`.
+    pub source: String,
 }
 
 /// A model entry for the picker.
@@ -187,6 +205,55 @@ mod tests {
             r#"{"action":"model_set","provider":"anthropic","model_id":"claude-x"}"#
         );
         assert_eq!(serde_json::from_str::<Action>(&json).unwrap(), a);
+    }
+
+    #[test]
+    fn run_command_action_roundtrip() {
+        let a = Action::RunCommand {
+            text: "/review:1 extra args".into(),
+        };
+        let json = serde_json::to_string(&a).unwrap();
+        assert_eq!(
+            json,
+            r#"{"action":"run_command","text":"/review:1 extra args"}"#
+        );
+        assert_eq!(serde_json::from_str::<Action>(&json).unwrap(), a);
+    }
+
+    #[test]
+    fn list_commands_action_roundtrip() {
+        let a = Action::ListCommands;
+        let json = serde_json::to_string(&a).unwrap();
+        assert_eq!(json, r#"{"action":"list_commands"}"#);
+        assert_eq!(serde_json::from_str::<Action>(&json).unwrap(), a);
+    }
+
+    #[test]
+    fn commands_list_roundtrip() {
+        let m = AgentMsg::CommandsList {
+            commands: vec![
+                WireCommand {
+                    name: "review:1".into(),
+                    description: Some("Review a file".into()),
+                    source: "extension".into(),
+                },
+                WireCommand {
+                    name: "deploy".into(),
+                    description: None,
+                    source: "prompt".into(),
+                },
+            ],
+        };
+        let json = serde_json::to_string(&m).unwrap();
+        assert!(json.starts_with(r#"{"type":"commands_list""#));
+        assert!(
+            json.contains(
+                r#"{"name":"review:1","description":"Review a file","source":"extension"}"#
+            )
+        );
+        // description omitted when None
+        assert!(json.contains(r#"{"name":"deploy","source":"prompt"}"#));
+        assert_eq!(serde_json::from_str::<AgentMsg>(&json).unwrap(), m);
     }
 
     #[test]
