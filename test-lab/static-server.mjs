@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 // Dependency-free static file server for the built PWA (client/dist).
 // Env: STATIC_PORT (default 8080), STATIC_ROOT (default ./client/dist).
 
