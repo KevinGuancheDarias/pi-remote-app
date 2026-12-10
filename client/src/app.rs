@@ -6,6 +6,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::OnceLock;
 
+use gloo_timers::callback::Timeout;
 use leptos::prelude::*;
 // Typed HTML element markers for `NodeRef<_>` (the underlying widget type
 // is web_sys::HtmlInputElement / HtmlTextAreaElement).
@@ -255,6 +256,21 @@ fn request_notification_permission() {
     let _ = Notification::request_permission();
 }
 
+/// Browser notification for an extension UI notice — only when the tab is
+/// hidden (visible tabs get the in-page toast instead).
+fn maybe_notify_notice(message: &str) {
+    let doc = window().document().expect("no document");
+    if !doc.hidden() {
+        return;
+    }
+    if Notification::permission() == web_sys::NotificationPermission::Denied {
+        return;
+    }
+    let opts = NotificationOptions::new();
+    opts.set_body(message);
+    let _ = Notification::new_with_options("PiTether", &opts);
+}
+
 // ---- connection driver ----
 
 fn connect() {
@@ -351,6 +367,7 @@ fn apply_effects(effects: Vec<Effect>) {
                 UI.with(|ui| *ui.auth.borrow_mut() = None);
             }
             Effect::NotifyDone { aborted } => maybe_notify(aborted),
+            Effect::ShowNotice { message, .. } => maybe_notify_notice(&message),
             Effect::RequestModels => {
                 if let Some(frame) =
                     driver_mut(|d| d.send_action(Action::ListModels).ok().flatten())
@@ -420,6 +437,7 @@ fn App() -> impl IntoView {
     view! {
         <div class="app">
             <StatusBar />
+            <NoticeToast />
             {move || {
                 if logged_in.get() {
                     view! { <ChatView /> }.into_any()
@@ -547,6 +565,71 @@ fn ErrorBar() -> impl IntoView {
         }}
     }
 }
+
+/// Ephemeral toast for extension UI notices (`ui_notice` frames): rendered
+/// right below the status bar, styled per level, auto-dismissed after a
+/// few seconds and on click. A fresh notice restarts the timer.
+#[component]
+fn NoticeToast() -> impl IntoView {
+    // Pending auto-dismiss timer; replaced whenever a new notice lands.
+    let timer: Rc<RefCell<Option<Timeout>>> = Rc::new(RefCell::new(None));
+
+    leptos::prelude::Effect::new(move |prev: Option<String>| {
+        let current = driver().with(|d| {
+            d.session
+                .notice
+                .as_ref()
+                .map(|n| n.message.clone())
+                .unwrap_or_default()
+        });
+        // Only (re)arm the timer when the toast actually changed — an
+        // unrelated signal update must not restart the dismiss countdown.
+        if !current.is_empty() && prev.as_deref() != Some(current.as_str()) {
+            if let Some(t) = timer.borrow_mut().take() {
+                t.cancel();
+            }
+            let timer_for_closure = Rc::clone(&timer);
+            let expected = current.clone();
+            let handle = Timeout::new(DISMISS_MS, move || {
+                timer_for_closure.borrow_mut().take();
+                // Guard: only dismiss the notice this timer was armed for,
+                // so a click-dismissed then re-arranged toast isn't clobbered.
+                driver().update(|d| {
+                    if d.session
+                        .notice
+                        .as_ref()
+                        .is_some_and(|n| n.message == expected)
+                    {
+                        d.session.notice = None;
+                    }
+                });
+            });
+            *timer.borrow_mut() = Some(handle);
+        }
+        current
+    });
+
+    view! {
+        {move || {
+            let notice = driver().with(|d| d.session.notice.clone());
+            match notice {
+                Some(n) => view! {
+                    <div
+                        class=format!("toast {}", n.level)
+                        title="Dismiss"
+                        on:click=move |_| driver().update(|d| d.session.notice = None)
+                    >
+                        {n.message}
+                    </div>
+                }
+                    .into_any(),
+                None => ().into_any(),
+            }
+        }}
+    }
+}
+
+const DISMISS_MS: u32 = 6000;
 
 #[component]
 fn LoginView() -> impl IntoView {

@@ -58,6 +58,16 @@ pub struct Turn {
     pub aborted: bool,
 }
 
+/// An ephemeral UI notice from the bridge (an extension's status message,
+/// e.g. `/planloop off` → "Plan-loop mode OFF."). Rendered as a toast;
+/// never part of the transcript.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    pub message: String,
+    /// `info` | `warning` | `error`.
+    pub level: String,
+}
+
 /// The full chat/session state.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Session {
@@ -80,6 +90,9 @@ pub struct Session {
     /// as soon as the listing arrives, even without a bridge in it.
     pub preferred_room: Option<String>,
     pub last_error: Option<String>,
+    /// The currently displayed UI notice toast (ephemeral: cleared on
+    /// dismiss / auto-dismiss timer, never persisted or replayed).
+    pub notice: Option<Notice>,
     /// Monotonic counter used to synthesize turn ids when the wire gives
     /// us none (deterministic — no RNG — so tests stay reproducible).
     pub id_seq: u64,
@@ -100,6 +113,9 @@ pub enum Effect {
     SendFrame(String),
     /// The turn finished — notify if the tab is hidden.
     NotifyDone { aborted: bool },
+    /// A UI notice arrived — the toast renders from `session.notice`;
+    /// this effect fires the browser notification when the tab is hidden.
+    ShowNotice { message: String, level: String },
     /// Connection is ready (post key-exchange on v2): ask for the model list.
     RequestModels,
     /// Connection is ready: ask for the slash-command list.
@@ -648,6 +664,13 @@ impl Driver {
             AgentMsg::CommandsList { commands } => {
                 self.session.commands = commands;
                 Vec::new()
+            }
+            AgentMsg::UiNotice { message, level } => {
+                self.session.notice = Some(Notice {
+                    message: message.clone(),
+                    level: level.clone(),
+                });
+                vec![Effect::ShowNotice { message, level }]
             }
             AgentMsg::ActionOk { action, data } => {
                 match action.as_str() {
@@ -1305,6 +1328,77 @@ mod tests {
         assert!(d.session.sealed);
         assert!(effects.contains(&Effect::RequestModels));
         assert!(effects.contains(&Effect::RequestCommands));
+    }
+
+    #[test]
+    fn ui_notice_stores_toast_and_emits_show_notice() {
+        let mut d = Driver::new();
+        let effects = d.handle_text(&bridge_frame(
+            "u1",
+            None,
+            &json!({"type":"ui_notice","message":"Plan-loop mode OFF.","level":"info"}),
+            None,
+        ));
+        assert_eq!(
+            effects,
+            vec![Effect::ShowNotice {
+                message: "Plan-loop mode OFF.".into(),
+                level: "info".into(),
+            }]
+        );
+        assert_eq!(
+            d.session.notice,
+            Some(Notice {
+                message: "Plan-loop mode OFF.".into(),
+                level: "info".into(),
+            })
+        );
+        // Notices never touch the transcript.
+        assert!(d.session.turns.is_empty());
+        // The app clears it on dismiss / auto-dismiss timer.
+        d.session.notice = None;
+        assert!(d.session.notice.is_none());
+    }
+
+    #[test]
+    fn ui_notice_level_defaults_to_info_and_error_surfaces() {
+        let mut d = Driver::new();
+        // Missing level → serde default "info".
+        d.handle_text(&bridge_frame(
+            "u2",
+            None,
+            &json!({"type":"ui_notice","message":"bare"}),
+            None,
+        ));
+        assert_eq!(d.session.notice.as_ref().unwrap().level, "info");
+        // Error level is preserved for toast styling.
+        d.handle_text(&bridge_frame(
+            "u3",
+            None,
+            &json!({"type":"ui_notice","message":"boom","level":"error"}),
+            None,
+        ));
+        assert_eq!(
+            d.session.notice,
+            Some(Notice {
+                message: "boom".into(),
+                level: "error".into(),
+            })
+        );
+        // A newer notice replaces the stale toast.
+        d.handle_text(&bridge_frame(
+            "u4",
+            None,
+            &json!({"type":"ui_notice","message":"fresh","level":"warning"}),
+            None,
+        ));
+        assert_eq!(
+            d.session.notice,
+            Some(Notice {
+                message: "fresh".into(),
+                level: "warning".into(),
+            })
+        );
     }
 
     #[test]
