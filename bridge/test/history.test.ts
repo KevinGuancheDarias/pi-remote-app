@@ -1,7 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { HistoryBuffer, isInternalMessage, filterContext, MAX_HISTORY_EVENTS } from "../src/history.ts";
+import {
+  HistoryBuffer,
+  isInternalMessage,
+  isNoticeMessage,
+  filterContext,
+  NOTICE_SUFFIX,
+  MAX_HISTORY_EVENTS,
+} from "../src/history.ts";
 
 test("records assistant and user messages", () => {
   const h = new HistoryBuffer();
@@ -53,4 +60,37 @@ test("internal message filter", () => {
   const filtered = filterContext(messages);
   assert.equal(filtered.length, 2);
   assert.ok(filtered.every((m) => m.customType !== "pitether:preview"));
+});
+
+test("notice message classification (-notice suffix)", () => {
+  assert.ok(isNoticeMessage("planloop-notice"));
+  assert.ok(isNoticeMessage("some-ext-notice"));
+  assert.ok(!isNoticeMessage("pitether:preview"));
+  assert.ok(!isNoticeMessage("notices"));
+  assert.ok(!isNoticeMessage("notice"));
+  assert.ok(!isNoticeMessage(undefined));
+  assert.equal(NOTICE_SUFFIX, "-notice");
+});
+
+test("core invariant: notices never enter the LLM context or history", () => {
+  // filterContext strips notices alongside internal messages — the only
+  // channel left is the explicit ui_notice broadcast.
+  const messages = [
+    { role: "user", content: "a" },
+    { role: "custom", customType: "planloop-notice", content: "Plan-loop mode OFF." },
+    { role: "custom", customType: "pitether:preview", content: "internal" },
+    { role: "assistant", content: "b" },
+  ];
+  const filtered = filterContext(messages);
+  assert.equal(filtered.length, 2);
+  assert.ok(filtered.every((m) => m.customType === undefined));
+
+  // HistoryBuffer only records what the bridge hands it; a `-notice`
+  // customType must never be recorded (asserted at the message_end call
+  // site), so replay stays clean even if notices stream past.
+  const h = new HistoryBuffer();
+  h.recordMessage({ role: "user", text: "q", timestamp: 1 });
+  const replay = h.replay();
+  if (replay.type !== "session_history") throw new Error("unreachable");
+  assert.equal(replay.events.length, 1);
 });

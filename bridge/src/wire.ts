@@ -103,6 +103,7 @@ export type AgentMsg =
   | { type: "action_error"; action: string; message: string }
   | { type: "models_list"; models: WireModel[]; current?: string }
   | { type: "commands_list"; commands: WireCommand[] }
+  | { type: "ui_notice"; message: string; level?: string }
   | { type: "error"; code: string; message: string }
   | { type: "key_exchange_ok" };
 

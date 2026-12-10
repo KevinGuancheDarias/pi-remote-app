@@ -80,7 +80,20 @@ export function isInternalMessage(customType: string | undefined): boolean {
   return !!customType && customType.startsWith(INTERNAL_PREFIX);
 }
 
+/**
+ * UI-notice convention: any cooperating extension may post a status
+ * notification by sending a custom message whose `customType` ends in
+ * `-notice` (e.g. `planloop-notice`). The bridge mirrors these to clients
+ * as ephemeral toasts — they must never reach the LLM context or the
+ * replay history either.
+ */
+export const NOTICE_SUFFIX = "-notice";
+
+export function isNoticeMessage(customType: string | undefined): boolean {
+  return !!customType && customType.endsWith(NOTICE_SUFFIX);
+}
+
 /** Filter a message list for the `context` event hook. */
 export function filterContext<T extends { customType?: string }>(messages: T[]): T[] {
-  return messages.filter((m) => !isInternalMessage(m.customType));
+  return messages.filter((m) => !isInternalMessage(m.customType) && !isNoticeMessage(m.customType));
 }

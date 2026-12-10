@@ -25,7 +25,7 @@ import type {
 import { loadConfig, type BridgeConfig } from "./config.ts";
 import { RelayConnection } from "./connection.ts";
 import { MessageQueue, type Delivery } from "./queue.ts";
-import { HistoryBuffer, isInternalMessage, filterContext } from "./history.ts";
+import { HistoryBuffer, isInternalMessage, isNoticeMessage, filterContext } from "./history.ts";
 import { validateImages } from "./images.ts";
 import { openJson, sealJson, sharedSecret } from "./crypto.ts";
 import {
@@ -455,8 +455,30 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("message_end", async (event, _ctx) => {
-    const message = (event as { message?: { role?: string; customType?: string; content?: unknown } }).message;
-    if (!message || isInternalMessage(message.customType)) return;
+    const message = (
+      event as {
+        message?: {
+          role?: string;
+          customType?: string;
+          content?: unknown;
+          details?: { level?: string };
+        };
+      }
+    ).message;
+    if (!message) return;
+    // UI notices (`customType` ending in `-notice`): ephemeral toasts for
+    // remote clients — never recorded in history, never sent to the LLM
+    // (filterContext strips them from context events too).
+    if (isNoticeMessage(message.customType)) {
+      const text = extractText(message.content);
+      if (!text) return;
+      const rawLevel = message.details?.level;
+      const level =
+        rawLevel === "warning" || rawLevel === "error" ? rawLevel : "info";
+      broadcast({ type: "ui_notice", message: text, level });
+      return;
+    }
+    if (isInternalMessage(message.customType)) return;
     if (message.role === "assistant") {
       const text = extractText(message.content);
       if (text) {
