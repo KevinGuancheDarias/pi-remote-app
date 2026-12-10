@@ -5,6 +5,11 @@ on:
     branches: [master]
   pull_request:
 
+# Superseded PR runs are cancelled instead of racing to the finish.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
 
