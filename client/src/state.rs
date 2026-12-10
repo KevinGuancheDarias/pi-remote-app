@@ -560,6 +560,13 @@ impl Driver {
                 self.session.queued = queued;
                 Vec::new()
             }
+            AgentMsg::ThinkingLevel { level } => {
+                // The picker must reflect the session's real level (set in
+                // Pi's own UI, a model switch, or from another device) —
+                // not silently default to "off".
+                self.session.thinking_level = Some(level);
+                Vec::new()
+            }
             AgentMsg::SessionHistory { events, .. } => {
                 apply_history(&mut self.session, &events);
                 Vec::new()
@@ -910,6 +917,41 @@ mod tests {
         assert_eq!(effects, vec![Effect::NotifyDone { aborted: false }]);
         assert!(d.session.turns[0].done);
         assert!(!d.session.busy);
+    }
+
+    #[test]
+    fn thinking_level_frame_updates_session_state() {
+        let mut d = Driver::new();
+        // Regression: without this frame the picker defaulted to "off"
+        // even when the Pi session ran at a higher thinking level.
+        assert_eq!(d.session.thinking_level, None);
+        d.handle_text(&bridge_frame(
+            "t1",
+            None,
+            &json!({"type":"thinking_level","level":"high"}),
+            None,
+        ));
+        assert_eq!(d.session.thinking_level.as_deref(), Some("high"));
+        // A later change (e.g. model switch clamping to off) also lands.
+        d.handle_text(&bridge_frame(
+            "t2",
+            None,
+            &json!({"type":"thinking_level","level":"off"}),
+            None,
+        ));
+        assert_eq!(d.session.thinking_level.as_deref(), Some("off"));
+    }
+
+    #[test]
+    fn thinking_set_action_ok_records_level() {
+        let mut d = Driver::new();
+        d.handle_text(&bridge_frame(
+            "t3",
+            None,
+            &json!({"type":"action_ok","action":"thinking_set","data":{"level":"medium"}}),
+            None,
+        ));
+        assert_eq!(d.session.thinking_level.as_deref(), Some("medium"));
     }
 
     #[test]

@@ -258,7 +258,11 @@ const handleAction = async (
           });
         }
         piRef?.setThinkingLevel(action.level as never);
-        return reply({ type: "action_ok", action: "thinking_set" });
+        // Pi clamps the level to the model's capabilities; report the
+        // effective one, both in the reply and to every other client.
+        const effective = piRef?.getThinkingLevel() ?? action.level;
+        broadcast({ type: "thinking_level", level: effective });
+        return reply({ type: "action_ok", action: "thinking_set", data: { level: effective } });
       }
       case "list_models": {
         if (!ctx) return reply({ type: "action_error", action: "list_models", message: "no session context" });
@@ -329,6 +333,10 @@ export default function (pi: ExtensionAPI) {
           clients.set(control.client, { sealed: false });
           // Full substitution replay for the (re)connecting client.
           sendToClient(control.client, history.replay());
+          // Mirror the session's active thinking level so the client's
+          // picker shows reality instead of defaulting to "off".
+          const level = piRef?.getThinkingLevel();
+          if (level) sendToClient(control.client, { type: "thinking_level", level });
         } else if (control.kind === "client_left") {
           // The client moved to another room (or vanished): drop its
           // sealed-session state so a later id reuse never inherits a
@@ -390,6 +398,16 @@ export default function (pi: ExtensionAPI) {
   pi.on("agent_start", async () => {
     queue.markBusy();
     broadcastBusy();
+  });
+
+  // Thinking level changed anywhere (Pi terminal UI, keybinding, model
+  // switch, our own thinking_set): keep remote pickers in sync.
+  pi.on("thinking_level_select", async (event) => {
+    const level = (event as { level?: string }).level;
+    const effective = piRef?.getThinkingLevel() ?? level;
+    if (typeof effective === "string") {
+      broadcast({ type: "thinking_level", level: effective });
+    }
   });
 
   pi.on("message_update", async (event, _ctx) => {

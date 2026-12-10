@@ -88,6 +88,10 @@ pub enum AgentMsg {
         #[serde(default)]
         queued: u32,
     },
+    /// The session's active thinking level (bridge → client sync). Sent to
+    /// each client right after connect/replay and broadcast whenever Pi's
+    /// effective level changes (terminal UI, model switch, clamping).
+    ThinkingLevel { level: String },
     /// Full history substitution (reconnect recovery).
     SessionHistory {
         events: Vec<HistoryEvent>,
@@ -150,6 +154,16 @@ mod tests {
         let json = serde_json::to_string(&m).unwrap();
         assert!(json.contains("\"type\":\"user_message\""));
         assert_eq!(serde_json::from_str::<ClientMsg>(&json).unwrap(), m);
+    }
+
+    #[test]
+    fn thinking_level_roundtrip() {
+        let m = AgentMsg::ThinkingLevel {
+            level: "high".into(),
+        };
+        let json = serde_json::to_string(&m).unwrap();
+        assert_eq!(json, r#"{"type":"thinking_level","level":"high"}"#);
+        assert_eq!(serde_json::from_str::<AgentMsg>(&json).unwrap(), m);
     }
 
     #[test]

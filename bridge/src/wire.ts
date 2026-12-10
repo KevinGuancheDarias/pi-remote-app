@@ -86,6 +86,7 @@ export type AgentMsg =
   | { type: "tool_result"; tool_call_id: string; result?: string; error?: string }
   | { type: "agent_done"; aborted?: boolean }
   | { type: "busy_state"; busy: boolean; queued?: number }
+  | { type: "thinking_level"; level: string }
   | { type: "session_history"; events: HistoryEvent[]; truncated?: boolean }
   | { type: "action_ok"; action: string; data?: unknown }
   | { type: "action_error"; action: string; message: string }
