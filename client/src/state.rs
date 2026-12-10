@@ -238,6 +238,14 @@ impl Driver {
         pitether_protocol::encode_frame(&frame)
     }
 
+    /// Seed saved credentials before the resume handshake (page reload).
+    /// Without this `session.auth` stays `None`, the arriving `AuthOk`
+    /// hits the no-auth branch, and the UI shows the login form even
+    /// though the socket authenticates.
+    pub fn resume_with(&mut self, auth: AuthInfo) {
+        self.session.auth = Some(auth);
+    }
+
     /// Build the `auth_token` control frame (reconnect with saved token).
     pub fn resume_frame(&self, token: &str, device_id: &str) -> ProtoResult<String> {
         let frame = Frame::control(&Control::AuthToken {
@@ -456,6 +464,10 @@ impl Driver {
             Control::Error { code, message } => {
                 self.session.last_error = Some(format!("{code}: {message}"));
                 if code == "auth_failed" || code == "rate_limited" {
+                    // Drop the session state too (not just the app-side
+                    // effect): a rejected resume must fall back to the
+                    // login form, which is gated on session.auth.
+                    self.session.auth = None;
                     vec![Effect::ClearAuth]
                 } else {
                     Vec::new()
@@ -1172,6 +1184,48 @@ mod tests {
             vec![(String::new(), "new file".to_string())]
         );
         assert!(diff_pairs_from_args("bash", &json!({})).is_empty());
+    }
+
+    #[test]
+    fn reload_resume_with_saved_token_stays_logged_in() {
+        // Regression: F5 on the phone re-asked for credentials. The app now
+        // seeds the driver with the saved token before connecting; the
+        // AuthOk must then keep session.auth set (the `logged_in` gate)
+        // and flip status via PersistAuth — never ClearAuth.
+        let mut d = Driver::new();
+        d.resume_with(AuthInfo {
+            token: "saved-tok".into(),
+            user: "kev".into(),
+            device_id: "dev".into(),
+            room: "default".into(),
+        });
+        assert!(d.session.auth.is_some());
+
+        let auth_ok = Frame::control(&Control::AuthOk {
+            user: Some("kev".into()),
+            bridge_x25519: None,
+        })
+        .unwrap();
+        let effects = d.handle_text(&pitether_protocol::encode_frame(&auth_ok).unwrap());
+        assert!(
+            effects.iter().any(|e| matches!(e, Effect::PersistAuth(_))),
+            "resume must emit PersistAuth so the UI flips to connected"
+        );
+        assert!(
+            d.session.auth.is_some(),
+            "a successful resume must never fall back to the login form"
+        );
+        assert_eq!(d.session.auth.as_ref().unwrap().token, "saved-tok");
+
+        // A revoked/stale token must still clear back to the login form.
+        let err = Frame::control(&Control::Error {
+            code: "auth_failed".into(),
+            message: "invalid or revoked token".into(),
+        })
+        .unwrap();
+        let effects = d.handle_text(&pitether_protocol::encode_frame(&err).unwrap());
+        assert!(effects.contains(&Effect::ClearAuth));
+        assert!(d.session.auth.is_none());
     }
 
     #[test]

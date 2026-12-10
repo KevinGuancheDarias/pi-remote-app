@@ -375,9 +375,16 @@ fn send_on_socket(frame: String) {
 fn App() -> impl IntoView {
     // `?room=` / saved room: joined as soon as the relay's listing arrives.
     driver().update(|d| d.session.preferred_room = preferred_room());
-    // Resume with a saved token, if present.
-    if let Some(auth) = saved_auth() {
-        UI.with(|ui| *ui.auth.borrow_mut() = Some(auth));
+    // Resume with a saved token, if present. Seed BOTH the app-level auth
+    // (used by onopen/reconnect) and the driver's session.auth (the
+    // `logged_in` UI gate) — seeding only the former made a page reload
+    // show the login form even though the socket authenticated.
+    if let Some(mut auth) = saved_auth() {
+        if let Some(room) = preferred_room() {
+            auth.room = room;
+        }
+        UI.with(|ui| *ui.auth.borrow_mut() = Some(auth.clone()));
+        driver().update(|d| d.resume_with(auth));
         connect();
     }
 
