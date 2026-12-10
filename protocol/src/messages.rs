@@ -118,11 +118,25 @@ pub enum AgentMsg {
     },
     /// Slash-command list response to `Action::ListCommands`.
     CommandsList { commands: Vec<WireCommand> },
+    /// Ephemeral UI notice (bridge → client): an extension's status message
+    /// (e.g. `/planloop off` → "Plan-loop mode OFF.") mirrored out of the
+    /// session as a toast. Never enters the LLM context or history replay.
+    UiNotice {
+        message: String,
+        /// `info` | `warning` | `error`; defaults to `info`.
+        #[serde(default = "default_notice_level")]
+        level: String,
+    },
     /// Error notification.
     Error { code: String, message: String },
     /// Bridge → client: sealed-box session established (sent plaintext,
     /// once, right after the key exchange; marks the connection sealed).
     KeyExchangeOk,
+}
+
+/// Default level for a `ui_notice` frame.
+fn default_notice_level() -> String {
+    "info".to_string()
 }
 
 /// One slash command (extension command, prompt template, or skill).
@@ -254,6 +268,30 @@ mod tests {
         // description omitted when None
         assert!(json.contains(r#"{"name":"deploy","source":"prompt"}"#));
         assert_eq!(serde_json::from_str::<AgentMsg>(&json).unwrap(), m);
+    }
+
+    #[test]
+    fn ui_notice_roundtrip() {
+        let m = AgentMsg::UiNotice {
+            message: "Plan-loop mode OFF.".into(),
+            level: "warning".into(),
+        };
+        let json = serde_json::to_string(&m).unwrap();
+        assert_eq!(
+            json,
+            r#"{"type":"ui_notice","message":"Plan-loop mode OFF.","level":"warning"}"#
+        );
+        assert_eq!(serde_json::from_str::<AgentMsg>(&json).unwrap(), m);
+        // Missing level defaults to info.
+        let bare: AgentMsg =
+            serde_json::from_str(r#"{"type":"ui_notice","message":"hi"}"#).unwrap();
+        assert_eq!(
+            bare,
+            AgentMsg::UiNotice {
+                message: "hi".into(),
+                level: "info".into()
+            }
+        );
     }
 
     #[test]
