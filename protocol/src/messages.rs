@@ -44,6 +44,12 @@ pub enum Action {
     RunCommand { text: String },
     /// Ask for the available slash-command list.
     ListCommands,
+    /// Ask for the roster of subagents that ran in this session
+    /// (pi-subagents integration; empty + `supported: false` when the
+    /// extension isn't installed).
+    ListSubagents,
+    /// Ask for one subagent's full transcript (by agent id).
+    GetSubagent { id: String },
 }
 
 /// Client → bridge payloads.
@@ -131,6 +137,22 @@ pub enum AgentMsg {
     },
     /// Slash-command list response to `Action::ListCommands`.
     CommandsList { commands: Vec<WireCommand> },
+    /// Subagent roster (response to `Action::ListSubagents`, also pushed
+    /// on roster lifecycle events). `supported` is the capability signal:
+    /// false when pi-subagents isn't installed in the session.
+    SubagentsList {
+        supported: bool,
+        agents: Vec<WireSubagent>,
+    },
+    /// One subagent's full transcript (response to `Action::GetSubagent`).
+    /// Full substitution, same recovery pattern as `SessionHistory`;
+    /// `running` tells the client to re-request while it streams live.
+    SubagentTranscript {
+        id: String,
+        running: bool,
+        truncated: bool,
+        entries: Vec<WireSubagentEntry>,
+    },
     /// Ephemeral UI notice (bridge → client): an extension's status message
     /// (e.g. `/planloop off` → "Plan-loop mode OFF.") mirrored out of the
     /// session as a toast. Never enters the LLM context or history replay.
@@ -161,6 +183,72 @@ pub struct WireCommand {
     pub description: Option<String>,
     /// `extension` | `prompt` | `skill`.
     pub source: String,
+}
+
+/// One subagent in the roster (the subset of pi-subagents' `SubagentInfo`
+/// the viewer needs — the bridge maps it, the client never sees the raw
+/// event payload).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WireSubagent {
+    pub id: String,
+    /// Agent type name. `type` is a Rust keyword — renamed on the wire.
+    #[serde(rename = "type")]
+    pub type_: String,
+    pub description: String,
+    /// pi-subagents status, passed through as-is:
+    /// `running` | `queued` | `completed` | `error` | `stopped` | `aborted`.
+    pub status: String,
+    /// Nesting depth: a top-level agent is 1.
+    pub depth: u32,
+    /// Set for nested agents: the agent that spawned this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_agent_id: Option<String>,
+    /// Set for workflow agents: the workflow run that spawned this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_id: Option<String>,
+    /// Epoch millis.
+    pub started_at: u64,
+    /// Epoch millis; absent while running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<u64>,
+    /// Time so far (until `completed_at`).
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub tool_uses: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// True when the agent's Pi session file exists — the client may then
+    /// request a full transcript via `Action::GetSubagent`.
+    #[serde(default)]
+    pub has_session_file: bool,
+}
+
+/// One entry of a subagent transcript (parsed from the agent's Pi session
+/// JSONL, size-capped by the bridge).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WireSubagentEntry {
+    /// `user_text` | `agent_text` | `thinking` | `tool_call` |
+    /// `tool_result` | `compaction`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// Entry text: user/assistant text, thinking, tool result body, or the
+    /// compaction summary. Already truncated by the bridge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// Tool name (`tool_call` / `tool_result` entries).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    /// Correlates a `tool_result` with its `tool_call`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    /// Tool arguments (`tool_call` entries only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<serde_json::Value>,
+    /// Tool failure message (`tool_result` entries only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// A model entry for the picker.
@@ -334,6 +422,115 @@ mod tests {
                 level: "info".into()
             }
         );
+    }
+
+    #[test]
+    fn list_subagents_actions_roundtrip() {
+        let a = Action::ListSubagents;
+        let json = serde_json::to_string(&a).unwrap();
+        assert_eq!(json, r#"{"action":"list_subagents"}"#);
+        assert_eq!(serde_json::from_str::<Action>(&json).unwrap(), a);
+        let a = Action::GetSubagent { id: "agt_1".into() };
+        let json = serde_json::to_string(&a).unwrap();
+        assert_eq!(json, r#"{"action":"get_subagent","id":"agt_1"}"#);
+        assert_eq!(serde_json::from_str::<Action>(&json).unwrap(), a);
+    }
+
+    #[test]
+    fn subagents_list_roundtrip() {
+        let m = AgentMsg::SubagentsList {
+            supported: true,
+            agents: vec![WireSubagent {
+                id: "agt_1".into(),
+                type_: "general-purpose".into(),
+                description: "Explore the codebase".into(),
+                status: "running".into(),
+                depth: 1,
+                parent_agent_id: None,
+                workflow_id: None,
+                started_at: 1_700_000_000_000,
+                completed_at: None,
+                duration_ms: 1234,
+                tool_uses: 7,
+                result: None,
+                error: None,
+                has_session_file: true,
+            }],
+        };
+        let json = serde_json::to_string(&m).unwrap();
+        assert!(json.starts_with(r#"{"type":"subagents_list","supported":true"#));
+        // `type` rename + optional fields omitted when None.
+        assert!(json.contains(r#""type":"general-purpose""#));
+        assert!(!json.contains("parent_agent_id"));
+        assert!(!json.contains("completed_at"));
+        assert_eq!(serde_json::from_str::<AgentMsg>(&json).unwrap(), m);
+        // Missing optionals default to None/0/false on the way back in.
+        let bare: AgentMsg = serde_json::from_str(
+            r#"{"type":"subagents_list","supported":false,"agents":[{"id":"a","type":"t","description":"","status":"completed","depth":1,"started_at":1,"duration_ms":0}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            bare,
+            AgentMsg::SubagentsList {
+                supported: false,
+                agents: vec![WireSubagent {
+                    id: "a".into(),
+                    type_: "t".into(),
+                    description: String::new(),
+                    status: "completed".into(),
+                    depth: 1,
+                    parent_agent_id: None,
+                    workflow_id: None,
+                    started_at: 1,
+                    completed_at: None,
+                    duration_ms: 0,
+                    tool_uses: 0,
+                    result: None,
+                    error: None,
+                    has_session_file: false,
+                }],
+            }
+        );
+    }
+
+    #[test]
+    fn subagent_transcript_roundtrip() {
+        let m = AgentMsg::SubagentTranscript {
+            id: "agt_1".into(),
+            running: true,
+            truncated: false,
+            entries: vec![
+                WireSubagentEntry {
+                    kind: "user_text".into(),
+                    text: Some("do the thing".into()),
+                    tool: None,
+                    tool_call_id: None,
+                    args: None,
+                    error: None,
+                },
+                WireSubagentEntry {
+                    kind: "tool_call".into(),
+                    text: None,
+                    tool: Some("bash".into()),
+                    tool_call_id: Some("tc1".into()),
+                    args: Some(serde_json::json!({"command": "ls"})),
+                    error: None,
+                },
+                WireSubagentEntry {
+                    kind: "tool_result".into(),
+                    text: Some("file.txt".into()),
+                    tool: Some("bash".into()),
+                    tool_call_id: Some("tc1".into()),
+                    args: None,
+                    error: None,
+                },
+            ],
+        };
+        let json = serde_json::to_string(&m).unwrap();
+        assert!(json.starts_with(r#"{"type":"subagent_transcript","id":"agt_1""#));
+        // Entry `type` rename; text omitted when None.
+        assert!(json.contains(r#"{"type":"user_text","text":"do the thing"}"#));
+        assert_eq!(serde_json::from_str::<AgentMsg>(&json).unwrap(), m);
     }
 
     #[test]

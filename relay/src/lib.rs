@@ -177,19 +177,40 @@ impl Relay {
     }
 
     /// Deliver a frame to a client slot by id.
+    ///
+    /// The slot's sender is cloned out of the registry lock BEFORE the
+    /// (potentially blocking) channel send: the send parks once that
+    /// peer's bounded out channel is full (it stopped reading), and
+    /// awaiting it under the global lock would freeze every registry
+    /// operation for every room — a stalled peer would deadlock the
+    /// whole relay.
     pub async fn send_to_client(&self, room: &str, client_id: &str, msg: Message) -> bool {
-        let rooms = self.rooms.lock().await;
-        match rooms.get(room).and_then(|r| r.clients.get(client_id)) {
-            Some((_, slot)) => slot.tx.send(msg).await.is_ok(),
+        let tx = {
+            let rooms = self.rooms.lock().await;
+            rooms
+                .get(room)
+                .and_then(|r| r.clients.get(client_id))
+                .map(|(_, slot)| slot.tx.clone())
+        };
+        match tx {
+            Some(tx) => tx.send(msg).await.is_ok(),
             None => false,
         }
     }
 
-    /// Deliver a frame to the bridge slot.
+    /// Deliver a frame to the bridge slot. Same lock-then-clone-then-send
+    /// shape as [`Self::send_to_client`] — see its comment for why the
+    /// send must not run under the registry lock.
     pub async fn send_to_bridge(&self, room: &str, msg: Message) -> bool {
-        let rooms = self.rooms.lock().await;
-        match rooms.get(room).and_then(|r| r.bridge.as_ref()) {
-            Some((_, slot)) => slot.tx.send(msg).await.is_ok(),
+        let tx = {
+            let rooms = self.rooms.lock().await;
+            rooms
+                .get(room)
+                .and_then(|r| r.bridge.as_ref())
+                .map(|(_, slot)| slot.tx.clone())
+        };
+        match tx {
+            Some(tx) => tx.send(msg).await.is_ok(),
             None => false,
         }
     }
@@ -359,6 +380,64 @@ mod tests {
         );
         relay.unregister_bridge("default", "b1").await;
         assert!(!relay.room_has_bridge("default").await);
+    }
+
+    /// Regression: a peer that stopped reading fills its bounded out
+    /// channel; the send to it must park WITHOUT holding the global
+    /// registry lock, or every other room's operations freeze with it
+    /// (the whole-relay deadlock seen in the field).
+    #[tokio::test]
+    async fn stalled_peer_does_not_block_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let relay = Arc::new(
+            Relay::new(Config {
+                bind: "127.0.0.1:0".parse().unwrap(),
+                data_dir: dir.path().to_path_buf(),
+                default_room: "default".into(),
+            })
+            .unwrap(),
+        );
+        // Bridge slot whose receiver is held but never read: once the
+        // bounded channel fills, sends to it block.
+        let (tx, _rx) = mpsc::channel::<Message>(2);
+        let filler = tx.clone();
+        filler.try_send(Message::Text("a".into())).unwrap();
+        filler.try_send(Message::Text("b".into())).unwrap();
+        relay
+            .register_bridge("default", "b1".into(), Slot { tx }, None)
+            .await
+            .unwrap();
+
+        // Park a send to the stalled peer (it will block on the full
+        // channel and never complete).
+        let relay_for_send = relay.clone();
+        let blocking = tokio::spawn(async move {
+            relay_for_send
+                .send_to_bridge("default", Message::Text("c".into()))
+                .await
+        });
+        // Let the blocking task reach its send.
+        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        // The registry must stay responsive while that send is parked.
+        let relay_probe = relay.clone();
+        let responsive = tokio::time::timeout(std::time::Duration::from_secs(2), async move {
+            assert!(relay_probe.room_has_bridge("default").await);
+            let (tx2, _rx2) = mpsc::channel::<Message>(4);
+            relay_probe
+                .register_client("default", "c1".into(), "u".into(), Slot { tx: tx2 })
+                .await;
+            assert_eq!(relay_probe.client_count("default").await, 1);
+            assert!(!relay_probe.list_rooms().await.is_empty());
+        })
+        .await
+        .is_ok();
+        assert!(
+            responsive,
+            "registry blocked behind a stalled peer send (deadlock regression)"
+        );
+        blocking.abort();
     }
 
     #[tokio::test]

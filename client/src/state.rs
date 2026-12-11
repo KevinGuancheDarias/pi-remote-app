@@ -5,7 +5,8 @@
 
 use pitether_protocol::frames::{Body, Control, RoomInfo, To};
 use pitether_protocol::messages::{
-    AgentMsg, ClientMsg, HistoryEvent, WireCommand, WireImage, WireModel,
+    AgentMsg, ClientMsg, HistoryEvent, WireCommand, WireImage, WireModel, WireSubagent,
+    WireSubagentEntry,
 };
 use pitether_protocol::sealed::{EphemeralKeyPair, SharedKey, seal};
 use pitether_protocol::{Frame, Result as ProtoResult};
@@ -76,6 +77,15 @@ pub struct Session {
     pub status: ConnStatus,
     pub auth: Option<AuthInfo>,
     pub turns: Vec<Turn>,
+    /// Monotonic counter of applied `session_history` replays: the view
+    /// layer watches it to jump to the latest message after a replay
+    /// (session selection / reconnect / F5).
+    pub history_applied: u64,
+    /// Monotonic counter of transcript-affecting live frames (chunks,
+    /// thinking, tool calls/results, done): the view layer watches it to
+    /// keep the transcript pinned to the bottom while streaming, as long
+    /// as follow mode is on (scroll near the bottom edge).
+    pub stream_seq: u64,
     pub busy: bool,
     pub queued: u32,
     pub models: Vec<WireModel>,
@@ -83,6 +93,20 @@ pub struct Session {
     /// Slash commands (extensions / prompt templates / skills) of the
     /// connected session, refreshed on connect and every modal open.
     pub commands: Vec<WireCommand>,
+    /// True once the bridge says pi-subagents is live in the session.
+    pub subagents_supported: bool,
+    /// The session's subagents roster (pushed on connect and on lifecycle
+    /// events; refreshed on modal open).
+    pub subagents: Vec<WireSubagent>,
+    /// The agent whose transcript the viewer shows (None = roster list).
+    pub subagent_selected: Option<String>,
+    /// Full transcript of `subagent_selected` (full substitution per frame).
+    pub subagent_transcript: Vec<WireSubagentEntry>,
+    /// The bridge dropped entries from `subagent_transcript` (caps hit).
+    pub subagent_transcript_truncated: bool,
+    /// Whether `subagent_selected` is still running (drives the ~2s
+    /// live-refresh re-request); set from each `subagent_transcript` frame.
+    pub subagent_running: bool,
     pub thinking_level: Option<String>,
     /// Default expansion state for thinking blocks (`!hideThinkingBlock`
     /// from the bridge's `thinking_config`). Only the INITIAL state: every
@@ -95,6 +119,13 @@ pub struct Session {
     /// Room the user asked for (`?room=` URL param / picker / saved): joined
     /// as soon as the listing arrives, even without a bridge in it.
     pub preferred_room: Option<String>,
+    /// Transient: a `join_room` for the persisted room was sent on token
+    /// resume and its `RoomJoined` confirmation has not arrived yet. Until
+    /// then the `Rooms` listing's "no move needed" branch must not request
+    /// models/commands — those frames would route to the relay's default
+    /// room (token resume always lands there), flashing a spurious
+    /// `bridge_unavailable` banner and an empty transcript.
+    pub pending_room_join: bool,
     pub last_error: Option<String>,
     /// The currently displayed UI notice toast (ephemeral: cleared on
     /// dismiss / auto-dismiss timer, never persisted or replayed).
@@ -180,6 +211,13 @@ impl Session {
 impl E2eeState {
     pub fn is_active(&self) -> bool {
         self.shared.is_some()
+    }
+
+    /// Drop the sealed session (the bridge restarted offering no key:
+    /// fall back to plaintext both ways).
+    pub fn reset(&mut self) {
+        self.shared = None;
+        self.awaiting_ok = false;
     }
 
     /// Start a sealed session: generate the ephemeral keypair, derive the
@@ -393,6 +431,40 @@ impl Driver {
         Ok(Some(frame))
     }
 
+    /// Ask for the subagents roster (modal open; the bridge also pushes
+    /// one on connect and on lifecycle events).
+    pub fn send_list_subagents(&mut self) -> ProtoResult<Option<String>> {
+        let ct = serde_json::to_value(ClientMsg::Action(
+            pitether_protocol::messages::Action::ListSubagents,
+        ))?;
+        Ok(Some(self.send_to_bridge(&ct, None)?))
+    }
+
+    /// Ask for one subagent's transcript (selection + ~2s live refresh
+    /// while the agent is still running).
+    pub fn send_get_subagent(&mut self, id: &str) -> ProtoResult<Option<String>> {
+        let ct = serde_json::to_value(ClientMsg::Action(
+            pitether_protocol::messages::Action::GetSubagent { id: id.to_string() },
+        ))?;
+        Ok(Some(self.send_to_bridge(&ct, None)?))
+    }
+
+    /// Drop all subagents viewer state (room switch).
+    fn reset_subagents(&mut self) {
+        self.session.subagents_supported = false;
+        self.session.subagents.clear();
+        self.clear_subagent_selection();
+    }
+
+    /// Drop the transcript view (selection change / modal close / swept
+    /// agent), keeping the roster.
+    pub fn clear_subagent_selection(&mut self) {
+        self.session.subagent_selected = None;
+        self.session.subagent_transcript.clear();
+        self.session.subagent_transcript_truncated = false;
+        self.session.subagent_running = false;
+    }
+
     pub fn send_cancel(&mut self) -> ProtoResult<Option<String>> {
         let ct = serde_json::to_value(ClientMsg::Cancel)?;
         Ok(Some(self.send_to_bridge(&ct, None)?))
@@ -473,7 +545,10 @@ impl Driver {
                 match (self.session.auth.clone(), bridge_x25519) {
                     (Some(auth), Some(pubkey)) => {
                         let mut effects = self.begin_e2ee(pubkey);
-                        effects.push(Effect::PersistAuth(auth));
+                        effects.push(Effect::PersistAuth(auth.clone()));
+                        if let Some(join) = self.rejoin_persisted_room(&auth) {
+                            effects.push(join);
+                        }
                         effects
                     }
                     // v1 resume: still "connected" — the status flip runs
@@ -481,7 +556,13 @@ impl Driver {
                     // hits whenever the client outpaces the bridge on a
                     // relay restart). RequestModels waits for the `rooms`
                     // listing the relay sends right after `auth_ok`.
-                    (Some(auth), None) => vec![Effect::PersistAuth(auth)],
+                    (Some(auth), None) => {
+                        let mut effects = vec![Effect::PersistAuth(auth.clone())];
+                        if let Some(join) = self.rejoin_persisted_room(&auth) {
+                            effects.push(join);
+                        }
+                        effects
+                    }
                     (None, _) => Vec::new(),
                 }
             }
@@ -501,6 +582,12 @@ impl Driver {
                         Ok(frame) => vec![Effect::SendFrame(frame)],
                         Err(_) => Vec::new(),
                     },
+                    // Resume rejoin still in flight: request nothing — the
+                    // frames would route to the default room. The `RoomJoined`
+                    // the relay answers the join with re-requests both in the
+                    // right room. (Any auto-join move above supersedes ours
+                    // and its `RoomJoined` clears the flag.)
+                    None if self.session.pending_room_join => Vec::new(),
                     // No move needed: if the current room has a plaintext
                     // (v1) bridge and no key exchange is in flight, the
                     // channel is up — ask for models.
@@ -529,6 +616,10 @@ impl Driver {
                 // Commands belong to the old session: drop the stale list
                 // (the fresh bridge re-sends its own on RequestCommands).
                 self.session.commands.clear();
+                // Subagents are session-scoped too: the fresh bridge
+                // pushes its own roster on connect.
+                self.reset_subagents();
+                self.session.pending_room_join = false;
                 self.on_new_socket();
                 let mut effects = match &self.session.auth {
                     Some(auth) => vec![Effect::PersistAuth(auth.clone())],
@@ -550,12 +641,32 @@ impl Driver {
                     // effect): a rejected resume must fall back to the
                     // login form, which is gated on session.auth.
                     self.session.auth = None;
+                    self.session.pending_room_join = false;
                     vec![Effect::ClearAuth]
                 } else {
                     Vec::new()
                 }
             }
             _ => Vec::new(),
+        }
+    }
+
+    /// Token resume drops the connection into the relay's default room
+    /// (the resume frame carries no room), while the persisted auth records
+    /// the room we were actually in — which may have the only bridge. Send
+    /// an explicit `join_room` for it (the relay's handler is move/idempotent)
+    /// and raise the pending flag so the `rooms` listing that arrives right
+    /// after `auth_ok` does not fire requests into the default room.
+    fn rejoin_persisted_room(&mut self, auth: &AuthInfo) -> Option<Effect> {
+        match self.join_room_frame(&auth.room) {
+            Ok(frame) => {
+                self.session.pending_room_join = true;
+                Some(Effect::SendFrame(frame))
+            }
+            Err(e) => {
+                self.session.last_error = Some(format!("join_room failed: {e}"));
+                None
+            }
         }
     }
 
@@ -581,6 +692,37 @@ impl Driver {
     }
 
     fn handle_body(&mut self, body: &Body) -> Vec<Effect> {
+        let rekey = self.rekey_if_bridge_restarted(body);
+        let mut effects = self.handle_body_inner(body);
+        effects.extend(rekey);
+        effects
+    }
+
+    /// Plaintext arriving while sealed means the bridge restarted (e.g.
+    /// Pi's `/reload` invalidated the old extension runner and a fresh
+    /// instance reconnected): the `client_key` handshake is gone, so
+    /// re-run the key exchange from the room listing's bridge pubkey —
+    /// or fall back to plaintext both ways when the bridge offers no
+    /// key (v1).
+    fn rekey_if_bridge_restarted(&mut self, body: &Body) -> Vec<Effect> {
+        if !self.session.sealed || matches!(body.ct, Value::String(_)) {
+            return Vec::new();
+        }
+        let room = self.session.auth.as_ref().map(|a| a.room.as_str());
+        let pubkey = room
+            .and_then(|r| self.session.rooms.iter().find(|x| x.name == r))
+            .and_then(|r| r.bridge_x25519.clone());
+        match pubkey {
+            Some(pubkey) => self.begin_e2ee(&pubkey),
+            None => {
+                self.session.sealed = false;
+                self.e2ee.reset();
+                Vec::new()
+            }
+        }
+    }
+
+    fn handle_body_inner(&mut self, body: &Body) -> Vec<Effect> {
         let ct = match self.e2ee.open_ct(&body.ct) {
             Ok(v) => v,
             Err(e) => {
@@ -605,12 +747,14 @@ impl Driver {
                     .turn_for(in_reply_to)
                     .assistant
                     .push_str(&delta);
+                self.session.stream_seq += 1;
                 Vec::new()
             }
             AgentMsg::ThinkingChunk { delta } => {
                 // Display-only: append to the current turn's thinking text,
                 // same correlation rules as AgentChunk.
                 self.session.turn_for(in_reply_to).thinking.push_str(&delta);
+                self.session.stream_seq += 1;
                 Vec::new()
             }
             AgentMsg::ThinkingConfig { default_expanded } => {
@@ -633,6 +777,7 @@ impl Driver {
                     error: None,
                     done: false,
                 });
+                self.session.stream_seq += 1;
                 Vec::new()
             }
             AgentMsg::ToolResult {
@@ -651,6 +796,7 @@ impl Driver {
                     tc.error = error;
                     tc.done = true;
                 }
+                self.session.stream_seq += 1;
                 Vec::new()
             }
             AgentMsg::AgentDone { aborted } => {
@@ -659,6 +805,7 @@ impl Driver {
                     turn.aborted = aborted;
                 }
                 self.session.busy = false;
+                self.session.stream_seq += 1;
                 vec![Effect::NotifyDone { aborted }]
             }
             AgentMsg::BusyState { busy, queued } => {
@@ -675,6 +822,7 @@ impl Driver {
             }
             AgentMsg::SessionHistory { events, .. } => {
                 apply_history(&mut self.session, &events);
+                self.session.history_applied += 1;
                 Vec::new()
             }
             AgentMsg::ModelsList { models, current } => {
@@ -684,6 +832,35 @@ impl Driver {
             }
             AgentMsg::CommandsList { commands } => {
                 self.session.commands = commands;
+                Vec::new()
+            }
+            AgentMsg::SubagentsList { supported, agents } => {
+                self.session.subagents_supported = supported;
+                // A vanished selection (swept record) drops its transcript.
+                let selected_gone = self
+                    .session
+                    .subagent_selected
+                    .as_ref()
+                    .is_some_and(|id| !agents.iter().any(|a| a.id == *id));
+                self.session.subagents = agents;
+                if selected_gone {
+                    self.clear_subagent_selection();
+                }
+                Vec::new()
+            }
+            AgentMsg::SubagentTranscript {
+                id,
+                running,
+                truncated,
+                entries,
+            } => {
+                // Only the selected agent's transcript lands (a late reply
+                // for a previous selection must not clobber the new one).
+                if self.session.subagent_selected.as_deref() == Some(id.as_str()) {
+                    self.session.subagent_transcript = entries;
+                    self.session.subagent_transcript_truncated = truncated;
+                    self.session.subagent_running = running;
+                }
                 Vec::new()
             }
             AgentMsg::UiNotice { message, level } => {
@@ -834,7 +1011,17 @@ pub fn apply_history(session: &mut Session, events: &[HistoryEvent]) {
                     .unwrap_or_default()
                     .to_string();
                 turns.push(Turn {
-                    id: ev.in_reply_to.clone().unwrap_or_default(),
+                    // User-message replay events carry no `in_reply_to`
+                    // (the bridge records the user echo without one), so a
+                    // bare `unwrap_or_default()` would hand EVERY replayed
+                    // turn the same empty-string id — and the transcript's
+                    // keyed `For` (app.rs TurnList) collapses duplicate
+                    // keys to a single turn. Fall back to a unique
+                    // positional id instead.
+                    id: ev
+                        .in_reply_to
+                        .clone()
+                        .unwrap_or_else(|| format!("replay-{}", turns.len())),
                     user_text: text,
                     images: Vec::new(),
                     thinking: String::new(),
@@ -868,6 +1055,31 @@ pub fn apply_history(session: &mut Session, events: &[HistoryEvent]) {
                     turn.assistant.push_str(delta);
                 }
             }
+            "tool_request" => {
+                // Mirror of the live ToolRequest handling: without this
+                // arm, replayed transcripts showed no tool cards at all
+                // (and the tool_result below had nothing to pair with).
+                if let Some(turn) = turns.last_mut() {
+                    turn.tool_calls.push(ToolCall {
+                        id: ev
+                            .payload
+                            .get("tool_call_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                        tool: ev
+                            .payload
+                            .get("tool")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                        args: ev.payload.get("args").cloned().unwrap_or(Value::Null),
+                        result: None,
+                        error: None,
+                        done: false,
+                    });
+                }
+            }
             "tool_result" => {
                 let id = ev.payload.get("tool_call_id").and_then(Value::as_str);
                 let result = ev
@@ -892,6 +1104,76 @@ pub fn apply_history(session: &mut Session, events: &[HistoryEvent]) {
         }
     }
     session.turns = turns;
+}
+
+/// One renderable block of a subagent transcript: tool results are folded
+/// back into their `tool_call` (paired by id) so the UI can reuse the main
+/// transcript's `ToolCallCard`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SubagentBlock {
+    UserText(String),
+    AgentText(String),
+    Thinking(String),
+    ToolCall(ToolCall),
+    Compaction(Option<String>),
+}
+
+/// Group raw transcript entries into render blocks (pure, unit-testable).
+pub fn group_subagent_entries(entries: &[WireSubagentEntry]) -> Vec<SubagentBlock> {
+    let mut blocks: Vec<SubagentBlock> = Vec::new();
+    let mut tool_index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for e in entries {
+        match e.kind.as_str() {
+            "user_text" => blocks.push(SubagentBlock::UserText(e.text.clone().unwrap_or_default())),
+            "agent_text" => {
+                blocks.push(SubagentBlock::AgentText(e.text.clone().unwrap_or_default()))
+            }
+            "thinking" => blocks.push(SubagentBlock::Thinking(e.text.clone().unwrap_or_default())),
+            "tool_call" => {
+                let tc = ToolCall {
+                    id: e.tool_call_id.clone().unwrap_or_default(),
+                    tool: e.tool.clone().unwrap_or_default(),
+                    args: e.args.clone().unwrap_or(Value::Null),
+                    result: None,
+                    error: None,
+                    done: false,
+                };
+                if !tc.id.is_empty() {
+                    tool_index.insert(tc.id.clone(), blocks.len());
+                }
+                blocks.push(SubagentBlock::ToolCall(tc));
+            }
+            "tool_result" => {
+                let result = e.text.clone();
+                let error = e.error.clone();
+                let paired = e
+                    .tool_call_id
+                    .as_deref()
+                    .and_then(|id| tool_index.get(id).copied())
+                    .and_then(|i| blocks.get_mut(i));
+                match paired {
+                    Some(SubagentBlock::ToolCall(tc)) => {
+                        tc.result = result;
+                        tc.error = error;
+                        tc.done = true;
+                    }
+                    // Unpaired (e.g. its call was dropped by a cap): show
+                    // it as a completed, nameless call.
+                    _ => blocks.push(SubagentBlock::ToolCall(ToolCall {
+                        id: e.tool_call_id.clone().unwrap_or_default(),
+                        tool: e.tool.clone().unwrap_or_default(),
+                        args: Value::Null,
+                        result,
+                        error,
+                        done: true,
+                    })),
+                }
+            }
+            "compaction" => blocks.push(SubagentBlock::Compaction(e.text.clone())),
+            _ => {}
+        }
+    }
+    blocks
 }
 
 /// Render assistant markdown to sanitized HTML.
@@ -1319,6 +1601,60 @@ mod tests {
                 payload: json!({"type":"action_ok","action":"user_echo","data":{"text":"second"}}),
             },
         ];
+        let frame = bridge_frame(
+            "h1",
+            None,
+            &json!({"type":"session_history","events":events,"truncated":false}),
+            None,
+        );
+        d.handle_text(&frame);
+        assert_eq!(d.session.turns.len(), 2);
+        assert_eq!(d.session.turns[0].user_text, "first");
+        assert_eq!(d.session.turns[0].assistant, "Hello there");
+        assert_eq!(d.session.turns[1].user_text, "second");
+        // Ids come from `in_reply_to` when present.
+        assert_eq!(d.session.turns[0].id, "m1");
+        assert_eq!(d.session.turns[1].id, "m2");
+        assert_eq!(d.session.history_applied, 1);
+        // Replaying the same history again substitutes, not appends — and
+        // ticks the replay counter once more (the view layer jumps to the
+        // bottom on every tick).
+        d.handle_text(&frame);
+        assert_eq!(d.session.turns.len(), 2);
+        assert_eq!(d.session.turns[1].assistant, "");
+        assert_eq!(d.session.history_applied, 2);
+    }
+
+    /// Regression: the bridge's user-echo replay events carry no
+    /// `in_reply_to` (neither the live path nor the history seeder
+    /// attaches one), so `apply_history` must hand each turn a unique
+    /// id — otherwise every replayed turn shares the empty-string key
+    /// and the transcript's keyed `For` collapses them to one card.
+    #[test]
+    fn apply_history_replay_turns_get_unique_ids() {
+        let mut d = Driver::new();
+        let events = vec![
+            HistoryEvent {
+                kind: "user_message".into(),
+                in_reply_to: None,
+                payload: json!({"type":"action_ok","action":"user_echo","data":{"text":"first"}}),
+            },
+            HistoryEvent {
+                kind: "agent_message".into(),
+                in_reply_to: None,
+                payload: chunk("one"),
+            },
+            HistoryEvent {
+                kind: "user_message".into(),
+                in_reply_to: None,
+                payload: json!({"type":"action_ok","action":"user_echo","data":{"text":"second"}}),
+            },
+            HistoryEvent {
+                kind: "agent_message".into(),
+                in_reply_to: None,
+                payload: chunk("two"),
+            },
+        ];
         d.handle_text(&bridge_frame(
             "h1",
             None,
@@ -1326,9 +1662,176 @@ mod tests {
             None,
         ));
         assert_eq!(d.session.turns.len(), 2);
+        let ids: Vec<&str> = d.session.turns.iter().map(|t| t.id.as_str()).collect();
+        assert_ne!(ids[0], ids[1]);
+        assert!(ids.iter().all(|id| !id.is_empty()));
         assert_eq!(d.session.turns[0].user_text, "first");
-        assert_eq!(d.session.turns[0].assistant, "Hello there");
+        assert_eq!(d.session.turns[0].assistant, "one");
         assert_eq!(d.session.turns[1].user_text, "second");
+        assert_eq!(d.session.turns[1].assistant, "two");
+    }
+
+    /// The view layer pins the transcript to the bottom on `stream_seq`
+    /// ticks (while follow mode is on): every transcript-affecting live
+    /// frame must tick it, and nothing else may.
+    #[test]
+    fn stream_seq_ticks_on_transcript_affecting_frames() {
+        let mut d = Driver::new();
+        d.send_user_message("go", vec![]).unwrap();
+        let base = d.session.stream_seq;
+        let bodies = [
+            json!({"type":"agent_chunk","delta":"a"}),
+            json!({"type":"thinking_chunk","delta":"t"}),
+            json!({"type":"tool_request","tool_call_id":"c1","tool":"bash","args":{}}),
+            json!({"type":"tool_result","tool_call_id":"c1","result":"ok"}),
+            json!({"type":"agent_done","aborted":false}),
+        ];
+        for body in bodies {
+            d.handle_text(&bridge_frame("s1", None, &body, None));
+        }
+        assert_eq!(d.session.stream_seq, base + 5);
+        // Frames that do not touch the transcript must not tick it.
+        d.handle_text(&bridge_frame(
+            "s2",
+            None,
+            &json!({"type":"busy_state","busy":true,"queued":0}),
+            None,
+        ));
+        assert_eq!(d.session.stream_seq, base + 5);
+    }
+
+    /// Regression: `apply_history` once had no `tool_request` arm, so
+    /// replayed transcripts showed no tool cards (and the results had
+    /// nothing to pair with).
+    #[test]
+    fn apply_history_replays_tool_calls() {
+        let mut d = Driver::new();
+        let events = vec![
+            HistoryEvent {
+                kind: "user_message".into(),
+                in_reply_to: None,
+                payload: json!({"type":"action_ok","action":"user_echo","data":{"text":"run it"}}),
+            },
+            HistoryEvent {
+                kind: "tool_request".into(),
+                in_reply_to: Some("t1".into()),
+                payload: json!({"type":"tool_request","tool_call_id":"c1","tool":"bash","args":{"command":"ls"}}),
+            },
+            HistoryEvent {
+                kind: "tool_result".into(),
+                in_reply_to: Some("t1".into()),
+                payload: json!({"type":"tool_result","tool_call_id":"c1","result":"file.txt"}),
+            },
+        ];
+        d.handle_text(&bridge_frame(
+            "h1",
+            None,
+            &json!({"type":"session_history","events":events,"truncated":false}),
+            None,
+        ));
+        assert_eq!(d.session.turns.len(), 1);
+        assert_eq!(d.session.turns[0].tool_calls.len(), 1);
+        let tc = &d.session.turns[0].tool_calls[0];
+        assert_eq!(tc.tool, "bash");
+        assert_eq!(tc.result.as_deref(), Some("file.txt"));
+        assert!(tc.done);
+    }
+
+    /// After a bridge restart (`/reload`) the first frames arrive
+    /// plaintext while the client still thinks it is sealed: that must
+    /// trigger a fresh key exchange from the room listing's pubkey.
+    #[test]
+    fn plaintext_while_sealed_triggers_rekey() {
+        let mut d = Driver::new();
+        let bridge = X25519KeyPair::generate();
+        let token_frame = Frame::control(&Control::Token {
+            token: "tok".into(),
+            user: "kev".into(),
+            device_id: "dev".into(),
+            room: "r1".into(),
+            bridge_x25519: Some(bridge.public_b64()),
+            version: 2,
+        })
+        .unwrap();
+        let effects = d.handle_text(&pitether_protocol::encode_frame(&token_frame).unwrap());
+        let client_key_frame = match &effects[1] {
+            Effect::SendFrame(f) => pitether_protocol::decode_frame(f).unwrap(),
+            other => panic!("expected SendFrame, got {other:?}"),
+        };
+        let shared = bridge
+            .shared_with(&match client_key_frame.as_control().unwrap() {
+                Control::ClientKey { pubkey, .. } => pubkey,
+                _ => unreachable!(),
+            })
+            .unwrap();
+        d.handle_text(&bridge_frame(
+            "k1",
+            None,
+            &json!({"type":"key_exchange_ok"}),
+            Some(&shared),
+        ));
+        assert!(d.session.sealed);
+        let rooms = Frame::control(&Control::Rooms {
+            rooms: vec![pitether_protocol::frames::RoomInfo {
+                name: "r1".into(),
+                has_bridge: true,
+                bridge_x25519: Some(bridge.public_b64()),
+                last_seen: 0,
+            }],
+        })
+        .unwrap();
+        d.handle_text(&pitether_protocol::encode_frame(&rooms).unwrap());
+
+        // Bridge restarted: a plaintext frame lands while sealed.
+        let effects = d.handle_text(&bridge_frame(
+            "p1",
+            None,
+            &json!({"type":"agent_chunk","delta":"hi"}),
+            None,
+        ));
+        let rekey = match &effects[0] {
+            Effect::SendFrame(f) => pitether_protocol::decode_frame(f).unwrap(),
+            other => panic!("expected a rekey SendFrame, got {other:?}"),
+        };
+        match rekey.as_control().unwrap() {
+            Control::ClientKey { pubkey, .. } => assert!(!pubkey.is_empty()),
+            other => panic!("wrong control {other:?}"),
+        }
+        assert!(d.session.sealed);
+    }
+
+    /// No bridge pubkey in the listing (v1 bridge): drop the sealed
+    /// state instead of re-keying, so both directions stay plaintext.
+    #[test]
+    fn plaintext_while_sealed_without_pubkey_falls_back() {
+        let mut d = Driver::new();
+        d.session.auth = Some(AuthInfo {
+            token: "tok".into(),
+            user: "kev".into(),
+            device_id: "dev".into(),
+            room: "r1".into(),
+        });
+        d.session.sealed = true;
+        let rooms = Frame::control(&Control::Rooms {
+            rooms: vec![pitether_protocol::frames::RoomInfo {
+                name: "r1".into(),
+                has_bridge: true,
+                bridge_x25519: None,
+                last_seen: 0,
+            }],
+        })
+        .unwrap();
+        d.handle_text(&pitether_protocol::encode_frame(&rooms).unwrap());
+
+        let effects = d.handle_text(&bridge_frame(
+            "p1",
+            None,
+            &json!({"type":"agent_chunk","delta":"hi"}),
+            None,
+        ));
+        assert!(!d.session.sealed);
+        assert!(!d.e2ee.is_active());
+        assert!(effects.is_empty());
     }
 
     #[test]
@@ -1609,6 +2112,173 @@ mod tests {
     }
 
     #[test]
+    fn subagents_list_populates_roster_and_button_condition() {
+        let mut d = Driver::new();
+        // Nothing yet: the composer button stays hidden.
+        assert!(!d.session.subagents_supported);
+        assert!(d.session.subagents.is_empty());
+        d.handle_text(&bridge_frame(
+            "sa1",
+            None,
+            &json!({"type":"subagents_list","supported":true,"agents":[
+                {"id":"a1","type":"general-purpose","description":"Explore","status":"running","depth":1,"started_at":1,"duration_ms":5,"tool_uses":3,"has_session_file":true},
+                {"id":"a2","type":"review","description":"Review diff","status":"completed","depth":2,"parent_agent_id":"a1","started_at":2,"completed_at":9,"duration_ms":7,"has_session_file":false}
+            ]}),
+            None,
+        ));
+        assert!(d.session.subagents_supported);
+        assert_eq!(d.session.subagents.len(), 2);
+        assert_eq!(d.session.subagents[0].type_, "general-purpose");
+        assert_eq!(
+            d.session.subagents[1].parent_agent_id.as_deref(),
+            Some("a1")
+        );
+        // A later empty roster (unsupported session) hides the button again.
+        d.handle_text(&bridge_frame(
+            "sa2",
+            None,
+            &json!({"type":"subagents_list","supported":false,"agents":[]}),
+            None,
+        ));
+        assert!(!d.session.subagents_supported);
+        assert!(d.session.subagents.is_empty());
+    }
+
+    #[test]
+    fn get_subagent_sends_right_body() {
+        let mut d = Driver::new();
+        let frame = d.send_get_subagent("a1").unwrap().unwrap();
+        let body = pitether_protocol::decode_frame(&frame)
+            .unwrap()
+            .as_msg()
+            .unwrap();
+        assert_eq!(body.to, To::Bridge);
+        assert_eq!(body.ct["action"], "get_subagent");
+        assert_eq!(body.ct["id"], "a1");
+        // list_subagents rides the same envelope shape.
+        let frame = d.send_list_subagents().unwrap().unwrap();
+        let body = pitether_protocol::decode_frame(&frame)
+            .unwrap()
+            .as_msg()
+            .unwrap();
+        assert_eq!(body.ct["action"], "list_subagents");
+    }
+
+    #[test]
+    fn subagent_transcript_populates_only_for_selected_id() {
+        let mut d = Driver::new();
+        let entries = json!([
+            {"type":"user_text","text":"go"},
+            {"type":"agent_text","text":"ok"}
+        ]);
+        // Not selected: dropped.
+        d.handle_text(&bridge_frame(
+            "st0",
+            None,
+            &json!({"type":"subagent_transcript","id":"other","running":false,"truncated":false,"entries":entries}),
+            None,
+        ));
+        assert!(d.session.subagent_transcript.is_empty());
+        // Selected: stored, running flag kept for the live-refresh poll.
+        d.session.subagent_selected = Some("a1".into());
+        d.handle_text(&bridge_frame(
+            "st1",
+            None,
+            &json!({"type":"subagent_transcript","id":"a1","running":true,"truncated":true,"entries":entries}),
+            None,
+        ));
+        assert_eq!(d.session.subagent_transcript.len(), 2);
+        assert_eq!(d.session.subagent_transcript[0].kind, "user_text");
+        assert!(d.session.subagent_running);
+        assert!(d.session.subagent_transcript_truncated);
+        // A later frame flips running off (poll stops).
+        d.handle_text(&bridge_frame(
+            "st2",
+            None,
+            &json!({"type":"subagent_transcript","id":"a1","running":false,"truncated":false,"entries":[]}),
+            None,
+        ));
+        assert!(!d.session.subagent_running);
+        assert!(d.session.subagent_transcript.is_empty());
+    }
+
+    #[test]
+    fn group_subagent_entries_pairs_tool_results_with_calls() {
+        let entries = vec![
+            WireSubagentEntry {
+                kind: "user_text".into(),
+                text: Some("go".into()),
+                tool: None,
+                tool_call_id: None,
+                args: None,
+                error: None,
+            },
+            WireSubagentEntry {
+                kind: "tool_call".into(),
+                text: None,
+                tool: Some("bash".into()),
+                tool_call_id: Some("tc1".into()),
+                args: Some(json!({"command":"ls"})),
+                error: None,
+            },
+            WireSubagentEntry {
+                kind: "tool_result".into(),
+                text: Some("file.txt".into()),
+                tool: Some("bash".into()),
+                tool_call_id: Some("tc1".into()),
+                args: None,
+                error: None,
+            },
+            WireSubagentEntry {
+                kind: "tool_result".into(),
+                text: None,
+                tool: Some("read".into()),
+                tool_call_id: Some("tc-orphan".into()),
+                args: None,
+                error: Some("nope".into()),
+            },
+            WireSubagentEntry {
+                kind: "compaction".into(),
+                text: Some("summary".into()),
+                tool: None,
+                tool_call_id: None,
+                args: None,
+                error: None,
+            },
+            WireSubagentEntry {
+                kind: "nonsense".into(),
+                text: None,
+                tool: None,
+                tool_call_id: None,
+                args: None,
+                error: None,
+            },
+        ];
+        let blocks = group_subagent_entries(&entries);
+        // user + (call folded with its result) + orphan result + compaction;
+        // the unknown kind is skipped.
+        assert_eq!(blocks.len(), 4);
+        assert_eq!(blocks[0], SubagentBlock::UserText("go".into()));
+        match &blocks[1] {
+            SubagentBlock::ToolCall(tc) => {
+                assert_eq!(tc.tool, "bash");
+                assert!(tc.done, "result folded back in");
+                assert_eq!(tc.result.as_deref(), Some("file.txt"));
+            }
+            other => panic!("expected ToolCall, got {other:?}"),
+        }
+        // Orphan result: rendered as its own completed block.
+        match &blocks[2] {
+            SubagentBlock::ToolCall(tc) => {
+                assert!(tc.done);
+                assert_eq!(tc.error.as_deref(), Some("nope"));
+            }
+            other => panic!("expected ToolCall, got {other:?}"),
+        }
+        assert_eq!(blocks[3], SubagentBlock::Compaction(Some("summary".into())));
+    }
+
+    #[test]
     fn filter_commands_substring_case_insensitive() {
         let cmds = vec![
             WireCommand {
@@ -1727,8 +2397,9 @@ mod tests {
     fn v1_token_resume_marks_connected() {
         // The client outpacing the bridge on a relay restart: AuthOk with
         // no bridge key must still persist auth + flip status via the
-        // PersistAuth effect (the app calls on_connected on it). RequestModels
-        // is deferred to the `rooms` listing the relay pushes right after.
+        // PersistAuth effect (the app calls on_connected on it). The resume
+        // also rejoins the persisted room; RequestModels waits for the
+        // `RoomJoined` that answers that join.
         let mut d = Driver::new();
         d.session.auth = Some(AuthInfo {
             token: "tok".into(),
@@ -1760,7 +2431,149 @@ mod tests {
         })
         .unwrap();
         let effects = d.handle_text(&pitether_protocol::encode_frame(&rooms).unwrap());
+        assert!(
+            !effects.contains(&Effect::RequestModels),
+            "the resume rejoin is still pending — requests would route to the default room"
+        );
+
+        // The relay confirms the (idempotent) rejoin: now request models.
+        let joined = Frame::control(&Control::RoomJoined {
+            room: "default".into(),
+            bridge_x25519: None,
+            version: 1,
+        })
+        .unwrap();
+        let effects = d.handle_text(&pitether_protocol::encode_frame(&joined).unwrap());
         assert!(effects.contains(&Effect::RequestModels));
+    }
+
+    #[test]
+    fn resume_auth_ok_rejoins_persisted_room() {
+        // Regression: token resume lands the connection in the relay's
+        // default room (the resume frame carries no room), while the saved
+        // auth records the real room. The client used to compare against
+        // auth.room, decide "no move needed", and never send join_room —
+        // every frame routed to `default`: spurious bridge_unavailable
+        // banner, no history replay, empty transcript.
+        let mut d = Driver::new();
+        d.resume_with(AuthInfo {
+            token: "tok".into(),
+            user: "kev".into(),
+            device_id: "dev".into(),
+            room: "good".into(),
+        });
+
+        let auth_ok = Frame::control(&Control::AuthOk {
+            user: Some("kev".into()),
+            bridge_x25519: None,
+        })
+        .unwrap();
+        let effects = d.handle_text(&pitether_protocol::encode_frame(&auth_ok).unwrap());
+        assert!(
+            effects.iter().any(|e| matches!(e, Effect::PersistAuth(_))),
+            "resume must still flip the UI to connected"
+        );
+        // An explicit rejoin of the persisted room goes out...
+        let join = effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::SendFrame(f) => Some(f.clone()),
+                _ => None,
+            })
+            .expect("resume must send join_room for the persisted room");
+        match pitether_protocol::decode_frame(&join)
+            .unwrap()
+            .as_control()
+            .unwrap()
+        {
+            Control::JoinRoom { room } => assert_eq!(room, "good"),
+            other => panic!("wrong control {other:?}"),
+        }
+        assert!(d.session.pending_room_join);
+
+        // The rooms listing follows and the good room has a bridge: still
+        // no requests — they would route to the default room.
+        let rooms = Frame::control(&Control::Rooms {
+            rooms: vec![room("default", false, None), room("good", true, None)],
+        })
+        .unwrap();
+        let effects = d.handle_text(&pitether_protocol::encode_frame(&rooms).unwrap());
+        assert!(!effects.contains(&Effect::RequestModels));
+        assert!(!effects.contains(&Effect::RequestCommands));
+        assert!(d.session.pending_room_join);
+
+        // The relay answers the join: flag clears, models + commands are
+        // requested in the right room.
+        let joined = Frame::control(&Control::RoomJoined {
+            room: "good".into(),
+            bridge_x25519: None,
+            version: 1,
+        })
+        .unwrap();
+        let effects = d.handle_text(&pitether_protocol::encode_frame(&joined).unwrap());
+        assert!(!d.session.pending_room_join);
+        assert!(effects.contains(&Effect::RequestModels));
+        assert!(effects.contains(&Effect::RequestCommands));
+    }
+
+    #[test]
+    fn resume_dead_room_single_live_moves() {
+        // Persisted room has no bridge and exactly one other room does:
+        // the AuthOk rejoin (persisted room) goes out first, then the
+        // Rooms/auto-join guard sends join_room(live) after it — the relay
+        // processes frames in order, so the connection ends in the live room.
+        let mut d = Driver::new();
+        d.resume_with(AuthInfo {
+            token: "tok".into(),
+            user: "kev".into(),
+            device_id: "dev".into(),
+            room: "dead".into(),
+        });
+
+        let auth_ok = Frame::control(&Control::AuthOk {
+            user: Some("kev".into()),
+            bridge_x25519: None,
+        })
+        .unwrap();
+        let effects = d.handle_text(&pitether_protocol::encode_frame(&auth_ok).unwrap());
+        let joins: Vec<String> = effects
+            .iter()
+            .filter_map(|e| match e {
+                Effect::SendFrame(f) => Some(f.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            joins.len(),
+            1,
+            "only the persisted-room rejoin fires on AuthOk"
+        );
+        match pitether_protocol::decode_frame(&joins[0])
+            .unwrap()
+            .as_control()
+            .unwrap()
+        {
+            Control::JoinRoom { room } => assert_eq!(room, "dead"),
+            other => panic!("wrong control {other:?}"),
+        }
+
+        let rooms = Frame::control(&Control::Rooms {
+            rooms: vec![room("dead", false, None), room("live", true, None)],
+        })
+        .unwrap();
+        let effects = d.handle_text(&pitether_protocol::encode_frame(&rooms).unwrap());
+        assert_eq!(effects.len(), 1);
+        match &effects[0] {
+            Effect::SendFrame(f) => match pitether_protocol::decode_frame(f)
+                .unwrap()
+                .as_control()
+                .unwrap()
+            {
+                Control::JoinRoom { room } => assert_eq!(room, "live"),
+                other => panic!("wrong control {other:?}"),
+            },
+            other => panic!("expected SendFrame, got {other:?}"),
+        }
     }
 
     fn room(name: &str, has_bridge: bool, key: Option<&str>) -> RoomInfo {
@@ -1994,5 +2807,27 @@ mod tests {
         assert!(d.session.last_error.is_some());
         d.handle_text("{\"type\":\"control\",\"body\":{\"kind\":\"nonsense\"}}");
         assert!(d.session.last_error.is_some());
+    }
+}
+
+#[cfg(test)]
+mod probe_tmp {
+    use super::*;
+    #[test]
+    fn probe_apply_history_on_real_replay() {
+        let raw = std::fs::read_to_string("/tmp/replay.json").unwrap();
+        let events: Vec<HistoryEvent> = serde_json::from_str(&raw).unwrap();
+        let mut s = Session::default();
+        apply_history(&mut s, &events);
+        eprintln!("turns: {}", s.turns.len());
+        for (i, t) in s.turns.iter().enumerate() {
+            eprintln!(
+                "turn {i}: tools={} thinking={} assistant_start={:?} user={:?}",
+                t.tool_calls.len(),
+                t.thinking.len(),
+                t.assistant.chars().take(50).collect::<String>(),
+                t.user_text.chars().take(30).collect::<String>()
+            );
+        }
     }
 }

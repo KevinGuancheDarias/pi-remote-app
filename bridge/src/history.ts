@@ -80,10 +80,42 @@ export class HistoryBuffer {
     this.events = [];
     this.truncated = false;
   }
+
+  /**
+   * Flag the replay as truncated. Used by {@link seedHistory}, which
+   * drops whole turns from the front to respect the cap and would
+   * otherwise never trip the buffer's own shift-based flag.
+   */
+  markTruncated(): void {
+    this.truncated = true;
+  }
 }
 
 /**
- * Join the `thinking` field of every `type === "thinking"` content block
+ * Join the text blocks of an assistant/user message content (plain string
+ * or multimodal content array). Lenient by design: unknown/malformed shapes
+ * yield "" instead of throwing.
+ */
+export function extractText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content
+      .filter((c): c is { type: "text"; text: string } => {
+        const block = c as { type?: string; text?: string };
+        return block?.type === "text" && typeof block.text === "string";
+      })
+      .map((c) => c.text)
+      .join("");
+  }
+  return "";
+}
+
+/** Clamp a string to `max` chars with an ellipsis marker (live mirror cap). */
+export function truncate(s: string, max: number): string {
+  return s.length > max ? `${s.slice(0, max)}…` : s;
+}
+
+/** Join the `thinking` field of every `type === "thinking"` content block
  * of an assistant message. Display-only (never sent to the LLM); returns
  * "" when the message has no thinking blocks or a malformed shape.
  */
@@ -125,4 +157,193 @@ export function isNoticeMessage(customType: string | undefined): boolean {
 /** Filter a message list for the `context` event hook. */
 export function filterContext<T extends { customType?: string }>(messages: T[]): T[] {
   return messages.filter((m) => !isInternalMessage(m.customType) && !isNoticeMessage(m.customType));
+}
+
+// ---- session-resume seeding ----
+
+/**
+ * Join the text blocks of a toolResult message content with newlines —
+ * mirrors the live tool_execution_end broadcast (which joins with "\n",
+ * unlike extractText's "" join for chat messages).
+ */
+function toolResultText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .filter((c): c is { type: "text"; text: string } => {
+      const block = c as { type?: string; text?: string };
+      return block?.type === "text" && typeof block.text === "string";
+    })
+    .map((c) => c.text)
+    .join("\n");
+}
+
+/** Entry timestamps: ISO strings in session files, ms in the live path. */
+function toTimestamp(ts: unknown): number {
+  if (typeof ts === "number" && Number.isFinite(ts)) return ts;
+  if (typeof ts === "string") {
+    const parsed = Date.parse(ts);
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+  return 0;
+}
+
+/**
+ * Seed the replay buffer from a resumed session's entries (the active
+ * branch, as returned by `ctx.sessionManager.getEntries()`), so a bridge
+ * that restarts with a resumed Pi session replays the existing transcript
+ * instead of a full-substitution empty buffer that wipes the client's view.
+ *
+ * Emits events with the SAME shapes the live message_end /
+ * tool_execution_start / tool_execution_end paths broadcast, so the client
+ * renders seeded history unchanged. Internal (`pitether:`) and notice
+ * (`-notice`) messages are skipped (same filters as the live path); every
+ * other entry type (session header, model/thinking changes, compaction,
+ * custom entries, …) is skipped. Malformed entries are skipped defensively —
+ * the seeder never throws.
+ *
+ * Within one assistant message the emitted order is thinking → tool calls
+ * → text: the text is buffered and flushed after any following toolResult
+ * entry (and before the next user entry / at the end), so the replayed
+ * transcript reads question → thought → tool call → tool result → answer,
+ * matching how the conversation actually unfolded.
+ */
+export function seedHistory(
+  history: HistoryBuffer,
+  entries: unknown[],
+  newId: () => string,
+): void {
+  // Synthetic turn-correlation id per user entry: events after a user
+  // message carry it as in_reply_to, matching the live path (which seeds
+  // currentTurnId from the user_message envelope).
+  let turnId: string | undefined;
+  // Buffered assistant text of the current message (flushed after any
+  // trailing toolResult so the answer follows the tool output).
+  let pendingText: { text: string; timestamp: number } | null = null;
+  // Collected LOCALLY (no cap) so the turn-aware truncation below can
+  // drop whole turns from the front; the buffer's own shift-based cap
+  // would otherwise cut mid-turn and leave orphaned thinking/tool events.
+  const events: HistoryEvent[] = [];
+  const flushPendingText = (): void => {
+    if (!pendingText) return;
+    events.push({
+      type: "agent_message",
+      in_reply_to: turnId,
+      payload: { type: "agent_chunk", delta: pendingText.text },
+    });
+    pendingText = null;
+  };
+  for (const raw of entries) {
+    try {
+      if (raw === null || typeof raw !== "object") continue;
+      const entry = raw as { type?: unknown; timestamp?: unknown; message?: unknown };
+      if (entry.type !== "message") continue;
+      const msg = entry.message;
+      if (msg === null || typeof msg !== "object") continue;
+      const m = msg as {
+        role?: unknown;
+        customType?: unknown;
+        content?: unknown;
+        toolCallId?: unknown;
+        isError?: unknown;
+      };
+      const customType = typeof m.customType === "string" ? m.customType : undefined;
+      if (isInternalMessage(customType) || isNoticeMessage(customType)) continue;
+      const timestamp = toTimestamp(entry.timestamp);
+
+      if (m.role === "user") {
+        // Flush the previous turn's answer before rotating the turn id.
+        flushPendingText();
+        // A user entry starts a new turn — rotate the correlation id even
+        // when the text is empty (e.g. an images-only or malformed entry).
+        turnId = newId();
+        // Record every structurally valid user entry, even with empty
+        // text (images-only / attachment-style): without a
+        // `user_message` event the turn has no boundary client-side and
+        // its thinking/answer would merge into the previous turn's card.
+        // Contentless (garbage) entries are skipped, as before.
+        if (Array.isArray(m.content) || typeof m.content === "string") {
+          events.push({
+            type: "user_message",
+            payload: {
+              type: "action_ok",
+              action: "user_echo",
+              data: { text: extractText(m.content) },
+            },
+          });
+        }
+        continue;
+      }
+
+      if (m.role === "assistant") {
+        // Order mirrors the live transcript: thinking block first, then
+        // tool calls; the message text is buffered until after any
+        // following toolResult entry.
+        flushPendingText();
+        const thinking = extractThinking(m.content);
+        if (thinking) {
+          events.push({
+            type: "thinking",
+            in_reply_to: turnId,
+            payload: { type: "thinking", text: thinking },
+          });
+        }
+        if (Array.isArray(m.content)) {
+          for (const part of m.content) {
+            if (part === null || typeof part !== "object") continue;
+            const p = part as { type?: unknown; id?: unknown; name?: unknown; arguments?: unknown };
+            if (p.type !== "toolCall") continue;
+            events.push({
+              type: "tool_request",
+              in_reply_to: turnId,
+              payload: {
+                type: "tool_request",
+                tool_call_id: String(p.id ?? ""),
+                tool: String(p.name ?? ""),
+                args: p.arguments ?? {},
+              },
+            });
+          }
+        }
+        const text = extractText(m.content);
+        if (text) {
+          pendingText = { text, timestamp };
+        }
+        continue;
+      }
+
+      if (m.role === "toolResult") {
+        const text = toolResultText(m.content);
+        const toolCallId = String(m.toolCallId ?? "");
+        events.push({
+          type: "tool_result",
+          in_reply_to: turnId,
+          payload:
+            m.isError === true
+              ? { type: "tool_result", tool_call_id: toolCallId, error: text || "tool error" }
+              : { type: "tool_result", tool_call_id: toolCallId, result: truncate(text, 4000) },
+        });
+        continue;
+      }
+      // system / custom roles and anything else: not part of the mirror.
+    } catch {
+      /* defensive: seeding must never throw */
+    }
+  }
+  flushPendingText();
+
+  // Turn-aware cap: drop whole turns from the front until the remainder
+  // fits, starting ON a user_message boundary so the replay never opens
+  // mid-turn (orphaned thinking/tool events would otherwise attach to the
+  // wrong card client-side).
+  let start = Math.max(0, events.length - MAX_HISTORY_EVENTS);
+  if (start > 0) {
+    // Only when dropping a prefix: advance to the first whole-turn
+    // boundary so the replay never opens mid-turn. Short seeds keep
+    // their leading events as-is (a session may legitimately start
+    // with a non-user entry only in degenerate/garbage inputs).
+    while (start < events.length && events[start].type !== "user_message") start++;
+  }
+  if (start > 0) history.markTruncated();
+  for (const event of events.slice(start)) history.recordEvent(event);
 }

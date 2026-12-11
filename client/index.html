@@ -196,6 +196,40 @@
         border: 1px solid #30363d; border-radius: 6px; padding: 0 4px;
       }
       .cmd-empty { color: var(--muted); font-size: 13px; padding: 8px; }
+
+      .composer-row button.subagents-btn { flex: 0 0 48px; position: relative; }
+      .subagent-badge {
+        position: absolute; top: -6px; right: -4px;
+        background: var(--warn); color: #000;
+        font-size: 10px; font-weight: 700;
+        border-radius: 8px; padding: 0 4px;
+      }
+      .subagents-modal { max-width: 560px; }
+      .subagent-list { max-height: 55vh; }
+      .subagent-status {
+        font-size: 11px; padding: 1px 6px; border-radius: 8px;
+        background: var(--panel-2); color: var(--muted); white-space: nowrap;
+      }
+      .subagent-status.running { background: #3a2d12; color: var(--warn); }
+      .subagent-status.wait { background: #3a2d12; color: var(--muted); }
+      .subagent-status.done { background: #12261e; color: var(--ok); }
+      .subagent-status.error { background: #4d1f1c; color: var(--err); }
+      .subagent-flag {
+        font-size: 11px; color: var(--muted);
+        border: 1px solid #30363d; border-radius: 6px; padding: 0 4px;
+      }
+      .subagent-meta { font-size: 11px; color: var(--muted); white-space: nowrap; }
+      .subagent-transcript { max-height: 55vh; gap: 8px; }
+      .subagent-transcript-title { display: flex; gap: 8px; align-items: center; }
+      .subagent-back {
+        background: none; border: 0; color: var(--accent);
+        font: inherit; font-size: 15px; cursor: pointer; padding: 0 4px;
+      }
+      .subagent-error { color: var(--err); font-size: 13px; padding: 8px; white-space: pre-wrap; }
+      .subagent-compaction {
+        color: var(--muted); font-size: 12px; text-align: center; padding: 4px 8px;
+        border-top: 1px dashed #30363d; border-bottom: 1px dashed #30363d;
+      }
       .modal-title { color: var(--muted); font-size: 12px; padding: 2px 8px; }
       button.room-row {
         width: 100%; text-align: left; background: none;

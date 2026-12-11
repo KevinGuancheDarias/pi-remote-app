@@ -130,6 +130,17 @@ if ever needed, is just `pi --mode rpc` with the same extension loaded inside.
 - Keep artifacts grouped: bridge work in `bridge/`, relay in its crate dir, docs in
   `docs/` (ADRs live there per the plan).
 
+## Verification policy (owner decision, 2026-12-11)
+
+**E2E-test every change before claiming it is fixed/implemented.** Unit tests,
+typechecks, and builds are necessary but NOT sufficient: the `/reload` button
+shipped passing 52/52 unit tests and then failed on the first real click
+("unknown command"). Before saying a change works, exercise it through the real
+path end-to-end (for the bridge: a live Pi session loading the extension; for
+the PWA: the built app in a browser; for the relay: a real WS connection), or
+state plainly that it is untested and say what is missing. "Tests green" is
+never a substitute for "I ran it".
+
 ## Environment notes
 
 - Dev machine: Linux server (`KGDL-SERVER02`), cargo at `/mnt/development/cargo/bin`,

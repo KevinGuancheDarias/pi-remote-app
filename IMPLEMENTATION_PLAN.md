@@ -77,6 +77,11 @@ Transport: JSON lines over WebSocket. Frames:
   `thinking_set`, `list_models` → `action_ok/action_error`). No approval prompts
   (`ui_request/ui_response`) — out of scope. Correlate turns by client-assigned
   message id (`in_reply_to`).
+- Subagents viewer (pi-subagents integration, additive MINOR frames): actions
+  `list_subagents` / `get_subagent{id}`; replies `subagents_list{supported, agents[]}`
+  (roster, also pushed on lifecycle events) and `subagent_transcript{id, running,
+  truncated, entries[]}` (full substitution, like `session_history`). The bridge reads
+  pi-subagents only over its `pi.events` bus — never imports it.
 - Liveness: relay pings; clients watchdog ~70s idle; reconnect with `[1,2,5,10,30]s` cap.
 - History sync on reconnect: bridge keeps an in-memory buffer fed by `message_end` and
   replays `session_history` (full substitution, client replaces local cache).

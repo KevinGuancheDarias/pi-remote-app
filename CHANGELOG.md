@@ -8,6 +8,103 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased] — 1.2.0 (development)
 
+### Added
+
+- **Subagents viewer**: a 🤖 button in the composer (with a running-agents
+  badge) opens a roster of the subagents that ran in the session — type,
+  description, status, tool-call count, nesting/workflow markers — and taps
+  through to the agent's **full conversation** (user/assistant text,
+  thinking, tool calls with args and results, compaction dividers). While
+  the selected agent is still running, its transcript live-refreshes every
+  ~2s (per-message granularity — pi-subagents exposes no token-level child
+  stream). New wire frames: `list_subagents`/`get_subagent` actions and
+  `subagents_list`/`subagent_transcript` replies. The bridge reads
+  pi-subagents strictly over its `pi.events` bus (lifecycle events +
+  `subagents:rpc:list`, transcripts parsed from each agent's session file,
+  size-capped) and never imports it; the UI degrades gracefully (button
+  hidden) when pi-subagents isn't installed.
+- **⟳ Reload-session button**: drives a resource hot-reload (extensions,
+  skills, templates, themes, keybindings, settings — the conversation is
+  not re-read) via a new bridge command `pitether-reload`, which calls
+  `ctx.reload()`. Pi's built-in `/reload` cannot be driven remotely: it
+  lives in the interactive-mode command layer and is not part of
+  `pi.getCommands()`, so the run_command path rejected it as unknown
+  (found by E2E testing, not by unit tests). The bridge's reload
+  teardown/reconnect re-seeds history, and the client re-runs its key
+  exchange when plaintext frames arrive while it still believes the
+  session is sealed (the bridge restart loses the old `client_key`
+  handshake) — falling back to plaintext when the bridge offers no key.
+- **Transcript follows live output while near the bottom**: as streamed
+  chunks/tool cards land, the view stays pinned to the latest message as
+  long as the scroll sits within ~150px of the bottom edge; scrolling up
+  to read history disengages the follow, scrolling back down re-engages
+  it (and every fresh replay/reconnect re-arms it). Replaces the old
+  unconditional auto-scroll, which targeted the document body instead of
+  the transcript scroller and therefore never worked.
+- **Session selection jumps to the latest message**: whenever a full
+  `session_history` replay lands (picking a session in the picker, a
+  reconnect, an F5), the transcript now scrolls to the bottom instead of
+  sitting at the top of up to 500 replayed events. The main transcript's
+  scroller is the `.turns` container, so this uses a dedicated scroll
+  helper rather than the body-level one.
+
+### Fixed
+
+- **The remote UI no longer loses its transcript when the Pi session
+  restarts**: the bridge's replay buffer (`session_history` is a full
+  substitution) used to start empty after a restart, so the next client
+  connect wiped its transcript with nothing. The bridge now seeds the
+  buffer from the resumed session's entries at `session_start` (via
+  `ctx.sessionManager.getEntries()`), replaying user/assistant messages,
+  thinking blocks, and tool calls/results in transcript order — internal
+  and notice messages stay filtered out.
+- **Subagent content no longer leaks into the remote UI**: pi-subagents
+  runs each subagent as a separate `AgentSession` in the same Pi process
+  and loads the bridge extension into it, so child sessions used to
+  broadcast their tool calls, thinking, and "Answer -" text to connected
+  clients and record them in the session history — and a child
+  `session_shutdown` could even stop the main relay connection. The bridge
+  now enforces session ownership: the first session to connect owns the
+  mirror (`bridge/src/ownership.ts`), every other pi instance in the
+  process stays silent, and session replacement (`new`/`resume`/`fork`)
+  rebinds ownership to the fresh session while keeping the relay
+  connection alive.
+- **F5 (page reload) no longer strands the client in the relay's default
+  room**: token resume carries no room, so the relay places the connection
+  in its default room, while the client compared the persisted room (the
+  real one, with the bridge) and decided "no move needed" — every frame
+  then routed to the default room, producing a spurious `bridge_unavailable`
+  banner and an empty transcript (no history replay). Resume now explicitly
+  rejoins the persisted room (`join_room`, which is move/idempotent on the
+  relay), holding off model/command requests until the join is confirmed.
+- **Replayed transcripts keep tool calls and turn boundaries**: the
+  client's history replay had no `tool_request` arm, so F5/reconnect
+  dropped every tool card (and its result had nothing to pair with);
+  image-only user messages produced no `user_message` event, merging
+  their turn into the previous card; and the 500-event cap could cut
+  mid-turn. Replays now carry tool calls, keep a boundary per user
+  message, and truncate at whole-turn boundaries.
+- **Replayed transcripts no longer collapse to a single turn**: bridge
+  user-echo replay events carry no `in_reply_to` (live path and history
+  seeder alike), so every replayed turn was keyed with the empty-string
+  id — and the transcript's keyed `For` dropped all but one card. User
+  messages without `in_reply_to` now get unique positional ids on replay.
+- **Subagents viewer no longer freezes the tab**: the 🤖 modal was
+  instantiated inside a reactive closure tracking the whole driver
+  signal, so every state update tore it down and re-created it — and each
+  fresh instance's open-effect wrote to the driver, re-triggering the
+  closure: a self-sustaining re-mount loop. The modal is now mounted once,
+  outside the closure (it hides itself while closed).
+- **Relay no longer deadlocks when a peer stops reading**: `send_to_client`
+  / `send_to_bridge` awaited the bounded per-connection channel send while
+  holding the global rooms mutex, so one stalled peer (a frozen tab, a busy
+  Pi) filled its 128-slot out channel and parked the next send **under the
+  lock** — freezing every registry operation for every room (unread sockets,
+  `CLOSE-WAIT` pile-up, HTTP still fast, CPU idle). The sender is now cloned
+  out of the lock before the send; per-connection backpressure is unchanged,
+  but a stalled peer can only stall the task sending to it. Regression test
+  `stalled_peer_does_not_block_registry` reproduces the deadlock.
+
 ## [1.1.0] - 2026-12-10
 
 ### Added

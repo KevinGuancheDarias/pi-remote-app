@@ -61,7 +61,9 @@ export type Action =
   | { action: "thinking_set"; level: string }
   | { action: "list_models" }
   | { action: "run_command"; text: string }
-  | { action: "list_commands" };
+  | { action: "list_commands" }
+  | { action: "list_subagents" }
+  | { action: "get_subagent"; id: string };
 
 export type ClientMsg =
   | { type: "user_message"; text: string; images?: WireImage[] }
@@ -91,6 +93,49 @@ export interface WireCommand {
   source: string;
 }
 
+/** One subagent in the roster (mapped from pi-subagents' SubagentInfo). */
+export interface WireSubagent {
+  id: string;
+  /** Agent type name (wire field is `type`). */
+  type: string;
+  description: string;
+  /** pi-subagents status, passed through: running|queued|completed|error|stopped|aborted. */
+  status: string;
+  /** Nesting depth: a top-level agent is 1. */
+  depth: number;
+  /** Set for nested agents: the agent that spawned this one. */
+  parent_agent_id?: string;
+  /** Set for workflow agents: the workflow run that spawned this one. */
+  workflow_id?: string;
+  /** Epoch millis. */
+  started_at: number;
+  /** Epoch millis; absent while running. */
+  completed_at?: number;
+  /** Time so far (until completed_at). */
+  duration_ms: number;
+  tool_uses: number;
+  result?: string;
+  error?: string;
+  /** True when the agent's Pi session file exists (transcript available). */
+  has_session_file: boolean;
+}
+
+/** One entry of a subagent transcript (parsed from the agent session JSONL). */
+export interface WireSubagentEntry {
+  /** "user_text" | "agent_text" | "thinking" | "tool_call" | "tool_result" | "compaction". */
+  type: string;
+  /** Entry text (already truncated by the bridge). */
+  text?: string;
+  /** Tool name (tool_call / tool_result entries). */
+  tool?: string;
+  /** Correlates a tool_result with its tool_call. */
+  tool_call_id?: string;
+  /** Tool arguments (tool_call entries only). */
+  args?: unknown;
+  /** Tool failure message (tool_result entries only). */
+  error?: string;
+}
+
 export type AgentMsg =
   | { type: "agent_chunk"; delta: string }
   | { type: "thinking_chunk"; delta: string }
@@ -105,6 +150,8 @@ export type AgentMsg =
   | { type: "action_error"; action: string; message: string }
   | { type: "models_list"; models: WireModel[]; current?: string }
   | { type: "commands_list"; commands: WireCommand[] }
+  | { type: "subagents_list"; supported: boolean; agents: WireSubagent[] }
+  | { type: "subagent_transcript"; id: string; running: boolean; truncated: boolean; entries: WireSubagentEntry[] }
   | { type: "ui_notice"; message: string; level?: string }
   | { type: "error"; code: string; message: string }
   | { type: "key_exchange_ok" };

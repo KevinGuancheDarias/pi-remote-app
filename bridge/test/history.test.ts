@@ -7,6 +7,7 @@ import {
   isInternalMessage,
   isNoticeMessage,
   filterContext,
+  seedHistory,
   NOTICE_SUFFIX,
   MAX_HISTORY_EVENTS,
 } from "../src/history.ts";
@@ -85,6 +86,278 @@ test("clear wipes the buffer", () => {
   h.clear();
   assert.equal(h.length, 0);
   assert.equal(h.wasTruncated, false);
+});
+
+// ---- seedHistory: resume seeding from session entries ----
+
+/** Deterministic synthetic turn ids for assertions. */
+function idFactory(prefix = "t"): () => string {
+  let n = 0;
+  return () => `${prefix}${++n}`;
+}
+
+test("seedHistory replays a resumed turn in order with a synthetic turn id", () => {
+  const entries = [
+    // session header + non-message entries are ignored
+    { type: "session", version: 3, id: "uuid", timestamp: "2024-12-03T14:00:00.000Z" },
+    {
+      type: "message",
+      id: "a1",
+      parentId: null,
+      timestamp: "2024-12-03T14:00:01.000Z",
+      message: { role: "user", content: [{ type: "text", text: "do the thing" }] },
+    },
+    {
+      type: "message",
+      id: "b2",
+      parentId: "a1",
+      timestamp: 1733234402000,
+      message: {
+        role: "assistant",
+        content: [
+          { type: "thinking", thinking: "hmm" },
+          { type: "toolCall", id: "call_1", name: "bash", arguments: { command: "ls" } },
+          { type: "text", text: "checking..." },
+        ],
+      },
+    },
+    {
+      type: "message",
+      id: "c3",
+      parentId: "b2",
+      timestamp: "2024-12-03T14:00:03.000Z",
+      message: {
+        role: "toolResult",
+        toolCallId: "call_1",
+        toolName: "bash",
+        content: [{ type: "text", text: "file.txt" }],
+        isError: false,
+      },
+    },
+    { type: "model_change", provider: "openai", modelId: "gpt-4o" },
+  ];
+  const h = new HistoryBuffer();
+  seedHistory(h, entries, idFactory("u"));
+  const replay = h.replay();
+  if (replay.type !== "session_history") throw new Error("unreachable");
+  assert.deepEqual(
+    replay.events.map((e) => e.type),
+    ["user_message", "thinking", "tool_request", "tool_result", "agent_message"],
+  );
+  // Every event after the user entry carries the user entry's synthetic
+  // turn id (the user_message itself has none, as in the live path).
+  assert.equal(replay.events[0].in_reply_to, undefined);
+  for (const e of replay.events.slice(1)) {
+    assert.equal(e.in_reply_to, "u1", `event ${e.type} lost correlation`);
+  }
+  // tool_request payload mirrors the live tool_execution_start broadcast.
+  assert.deepEqual(replay.events[2].payload, {
+    type: "tool_request",
+    tool_call_id: "call_1",
+    tool: "bash",
+    args: { command: "ls" },
+  });
+  // tool_result payload mirrors the live tool_execution_end broadcast.
+  assert.deepEqual(replay.events[3].payload, {
+    type: "tool_result",
+    tool_call_id: "call_1",
+    result: "file.txt",
+  });
+});
+
+test("seedHistory keeps a turn boundary for empty-text (attachment-style) user entries", () => {
+  const entries = [
+    {
+      type: "message",
+      id: "a",
+      timestamp: 1,
+      message: {
+        role: "user",
+        content: [{ type: "image", data: "x", mimeType: "image/png" }],
+      },
+    },
+    {
+      type: "message",
+      id: "b",
+      timestamp: 2,
+      message: { role: "assistant", content: [{ type: "text", text: "answer" }] },
+    },
+  ];
+  const h = new HistoryBuffer();
+  seedHistory(h, entries, idFactory("e"));
+  const replay = h.replay();
+  if (replay.type !== "session_history") throw new Error("unreachable");
+  // The image-only user entry still emits a (empty-text) user_message:
+  // without it the answer would merge into a previous turn's card.
+  assert.deepEqual(replay.events.map((e) => e.type), ["user_message", "agent_message"]);
+  assert.deepEqual((replay.events[0].payload as { data?: { text?: string } }).data, { text: "" });
+  assert.equal(replay.events[1].in_reply_to, "e1");
+});
+
+test("seedHistory truncates at turn boundaries, never mid-turn", () => {
+  const entries: unknown[] = [];
+  const turns = Math.ceil((MAX_HISTORY_EVENTS + 50) / 2);
+  for (let i = 0; i < turns; i++) {
+    entries.push({
+      type: "message",
+      id: `u${i}`,
+      timestamp: i,
+      message: { role: "user", content: [{ type: "text", text: `q${i}` }] },
+    });
+    entries.push({
+      type: "message",
+      id: `a${i}`,
+      timestamp: i,
+      message: { role: "assistant", content: [{ type: "text", text: `r${i}` }] },
+    });
+  }
+  const h = new HistoryBuffer();
+  seedHistory(h, entries, idFactory("c"));
+  const replay = h.replay();
+  if (replay.type !== "session_history") throw new Error("unreachable");
+  assert.ok(replay.events.length <= MAX_HISTORY_EVENTS);
+  assert.equal(replay.truncated, true);
+  // The replay opens on a turn boundary (a user message), never with
+  // orphaned thinking/tool events or a half turn.
+  assert.equal(replay.events[0].type, "user_message");
+  assert.equal(
+    (replay.events[0].payload as { data?: { text?: string } }).data?.text,
+    `q${turns - MAX_HISTORY_EVENTS / 2}`,
+  );
+});
+
+test("seedHistory skips internal and notice messages", () => {
+  const entries = [
+    {
+      type: "message",
+      timestamp: 1,
+      message: { role: "user", content: [{ type: "text", text: "real prompt" }] },
+    },
+    {
+      type: "message",
+      timestamp: 2,
+      message: { role: "user", customType: "pitether:preview", content: "internal" },
+    },
+    {
+      type: "message",
+      timestamp: 3,
+      message: { role: "custom", customType: "foo-notice", content: "a toast" },
+    },
+    {
+      type: "message",
+      timestamp: 4,
+      message: { role: "assistant", content: [{ type: "text", text: "answer" }] },
+    },
+  ];
+  const h = new HistoryBuffer();
+  seedHistory(h, entries, idFactory());
+  const replay = h.replay();
+  if (replay.type !== "session_history") throw new Error("unreachable");
+  assert.deepEqual(
+    replay.events.map((e) => e.type),
+    ["user_message", "agent_message"],
+  );
+  const payload = JSON.stringify(replay.events);
+  assert.ok(!payload.includes("internal"));
+  assert.ok(!payload.includes("toast"));
+});
+
+test("seedHistory of a long session keeps the most recent MAX_HISTORY_EVENTS", () => {
+  const entries = Array.from({ length: MAX_HISTORY_EVENTS + 10 }, (_, i) => ({
+    type: "message",
+    timestamp: i,
+    message: { role: "user", content: [{ type: "text", text: `msg ${i}` }] },
+  }));
+  const h = new HistoryBuffer();
+  seedHistory(h, entries, idFactory());
+  assert.equal(h.length, MAX_HISTORY_EVENTS);
+  assert.equal(h.wasTruncated, true);
+  const replay = h.replay();
+  if (replay.type !== "session_history") throw new Error("unreachable");
+  assert.equal(replay.truncated, true);
+  // Oldest 10 shifted out; the most recent survives.
+  const first = replay.events[0].payload as { data?: { text?: string } };
+  const last = replay.events[replay.events.length - 1].payload as { data?: { text?: string } };
+  assert.equal(first.data?.text, `msg 10`);
+  assert.equal(last.data?.text, `msg ${MAX_HISTORY_EVENTS + 9}`);
+});
+
+test("seedHistory skips garbage entries without throwing", () => {
+  const entries: unknown[] = [
+    null,
+    42,
+    "nonsense",
+    [],
+    { type: "unknown_future_type" },
+    { type: "message" }, // no message field
+    { type: "message", message: null },
+    { type: "message", message: { role: "user" } }, // no content: no event, no throw
+    {
+      type: "message",
+      message: { role: "assistant", content: [null, 5, { type: "text" }, { type: "text", text: "ok" }] },
+    },
+  ];
+  const h = new HistoryBuffer();
+  seedHistory(h, entries, idFactory());
+  const replay = h.replay();
+  if (replay.type !== "session_history") throw new Error("unreachable");
+  assert.deepEqual(
+    replay.events.map((e) => e.type),
+    ["agent_message"],
+  );
+  assert.equal(replay.truncated, false);
+});
+
+test("seedHistory records tool errors with the 'tool error' fallback", () => {
+  const h = new HistoryBuffer();
+  seedHistory(
+    h,
+    [
+      {
+        type: "message",
+        timestamp: 1,
+        message: { role: "user", content: "q" },
+      },
+      {
+        type: "message",
+        timestamp: 2,
+        message: {
+          role: "toolResult",
+          toolCallId: "call_9",
+          toolName: "bash",
+          content: [],
+          isError: true,
+        },
+      },
+      {
+        type: "message",
+        timestamp: 3,
+        message: {
+          role: "toolResult",
+          toolCallId: "call_a",
+          toolName: "bash",
+          content: [{ type: "text", text: "boom" }],
+          isError: true,
+        },
+      },
+    ],
+    idFactory(),
+  );
+  const replay = h.replay();
+  if (replay.type !== "session_history") throw new Error("unreachable");
+  assert.deepEqual(replay.events[1].payload, {
+    type: "tool_result",
+    tool_call_id: "call_9",
+    error: "tool error",
+  });
+  assert.deepEqual(replay.events[2].payload, {
+    type: "tool_result",
+    tool_call_id: "call_a",
+    error: "boom",
+  });
+  // Both results correlate with the user entry's turn id.
+  assert.equal(replay.events[1].in_reply_to, "t1");
+  assert.equal(replay.events[2].in_reply_to, "t1");
 });
 
 test("internal message filter", () => {

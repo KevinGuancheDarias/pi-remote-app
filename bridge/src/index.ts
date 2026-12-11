@@ -4,10 +4,12 @@
  * deps (Node 22 global WebSocket + node:crypto).
  *
  * Inbound:  user_message (steer when busy, queue-drained at agent_settled),
- *           cancel, actions (compact/new/model_set/thinking_set/list_models).
+ *           cancel, actions (compact/new/model_set/thinking_set/list_models/
+ *           list_commands/run_command/list_subagents/get_subagent).
  * Outbound: message_update → agent_chunk, message_end → history buffer,
  *           tool_execution_start/end → tool_request/tool_result,
- *           agent_settled → agent_done + idle state.
+ *           agent_settled → agent_done + idle state,
+ *           pi-subagents lifecycle → subagents_list/subagent_transcript.
  * E2EE:     per-client X25519 sealed boxes (v2) once key exchange completes.
  *
  * NOTE: all connection/session state lives at MODULE scope, not inside the
@@ -24,15 +26,20 @@ import type {
 
 import { loadConfig, type BridgeConfig } from "./config.ts";
 import { RelayConnection } from "./connection.ts";
+import { SessionOwnership } from "./ownership.ts";
 import { MessageQueue, type Delivery } from "./queue.ts";
 import {
   HistoryBuffer,
+  extractText,
   extractThinking,
   isInternalMessage,
   isNoticeMessage,
   filterContext,
+  seedHistory,
+  truncate,
 } from "./history.ts";
 import { validateImages } from "./images.ts";
+import { SubagentViewer } from "./subagents.ts";
 import { openJson, sealJson, sharedSecret } from "./crypto.ts";
 import {
   asEnvelope,
@@ -71,6 +78,13 @@ interface PromptItem {
 const queue = new MessageQueue<PromptItem>();
 const history = new HistoryBuffer();
 /**
+ * Subagents viewer (roster + transcripts over pi-subagents' `pi.events`
+ * bus). Module-scoped like the rest of the bridge state; attached ONLY
+ * after the ownership claim (child sessions never attach) and reset on
+ * session replacement.
+ */
+const viewer = new SubagentViewer();
+/**
  * Default expansion state for the client's thinking blocks: `!
  * getSettings().hideThinkingBlock`. Read at session_start; the owner
  * flipping it mid-session is rare, and connecting clients always get the
@@ -82,6 +96,36 @@ const clients = new Map<string, ClientSession>();
 /** Current turn correlation id (seeded from the user_message envelope). */
 let currentTurnId: string | undefined;
 let started = false;
+
+/**
+ * Session-ownership guard: pi-subagents (and any multi-session SDK usage)
+ * runs child AgentSessions in THIS process, each loading this extension —
+ * so the factory runs inside subagents too. Invariant: the first session
+ * to connect owns the relay mirror; every other pi instance stays silent
+ * (no ctxRef hijack, no broadcast/history recording, no connection
+ * teardown). On session replacement (new/resume/fork) the owner marks a
+ * pending replacement so the fresh pi instance may re-claim while the
+ * relay connection survives. See ownership.ts for the full rationale.
+ */
+const ownership = new SessionOwnership();
+
+/**
+ * Coalesced `subagents_list` broadcast: roster lifecycle events are
+ * low-frequency but can burst (a workflow starting five agents fires five
+ * `created`s), so at most one push per ~250ms.
+ */
+let rosterTimer: ReturnType<typeof setTimeout> | null = null;
+const scheduleRosterBroadcast = (): void => {
+  if (rosterTimer) return;
+  rosterTimer = setTimeout(() => {
+    rosterTimer = null;
+    broadcast({
+      type: "subagents_list",
+      supported: viewer.isSupported,
+      agents: viewer.agents(),
+    });
+  }, 250);
+};
 
 const log = (level: "info" | "warn" | "error", msg: string): void => {
   const prefix = "[pitether]";
@@ -308,6 +352,23 @@ const handleAction = async (
         }));
         return reply({ type: "commands_list", commands });
       }
+      case "list_subagents": {
+        // Authoritative roster (rpc:list snapshot merged over the
+        // event-built one); unsupported sessions answer supported:false.
+        const { supported, agents } = await viewer.list();
+        return reply({ type: "subagents_list", supported, agents });
+      }
+      case "get_subagent": {
+        const transcript = viewer.transcript(action.id);
+        if (!transcript) {
+          return reply({
+            type: "action_error",
+            action: "get_subagent",
+            message: `unknown subagent: ${action.id}`,
+          });
+        }
+        return reply({ type: "subagent_transcript", ...transcript });
+      }
       case "run_command": {
         if (!piRef) return reply({ type: "action_error", action: "run_command", message: "extension not attached" });
         // Strict validation: the first token must name a known command.
@@ -341,18 +402,51 @@ const handleAction = async (
 // ---- lifecycle wiring (factory) ----
 
 export default function (pi: ExtensionAPI) {
-  piRef = pi;
+  // NOTE: piRef is deliberately NOT assigned here — Pi invokes this factory
+  // for every child AgentSession too (pi-subagents), and a child must never
+  // hijack the API used to emit prompts. It is bound after the ownership
+  // claim in session_start.
 
   pi.registerCommand("pitether-new-session", {
     description: "Internal: start a fresh PiTether session",
     handler: async (_args, ctx) => {
+      // Child sessions never run bridge commands.
+      if (!ownership.isOwner(pi)) return;
       history.clear();
       await ctx.newSession();
     },
   });
 
+  pi.registerCommand("pitether-reload", {
+    description:
+      "Internal: reload Pi resources (extensions, skills, templates, themes, settings)",
+    handler: async (_args, ctx) => {
+      // Child sessions (pi-subagents) must never reload the parent's
+      // resource set — same guard as the new-session command.
+      if (!ownership.isOwner(pi)) return;
+      // Pi's built-in `/reload` lives in the interactive-mode command
+      // layer and is NOT part of `pi.getCommands()` (extension commands
+      // only), so the remote UI cannot drive it through the run_command
+      // path (resolveCommand rejects it as unknown). This command is the
+      // extension-API route to the same `AgentSession.reload()`; the
+      // bridge's session_shutdown(reason:"reload") teardown releases the
+      // relay room slot and the fresh instance re-seeds + reconnects.
+      await ctx.reload();
+    },
+  });
+
   pi.on("session_start", async (_event, ctx) => {
+    // Child detection FIRST, before touching any state: a subagent
+    // session never claims ownership and never updates ctxRef /
+    // thinkingDefaultExpanded.
+    if (!ownership.claim(pi)) return;
+    piRef = pi;
     ctxRef = ctx;
+    // Subagents wiring sits behind the ownership claim: child AgentSessions
+    // (pi-subagents) never attach and never broadcast their own events.
+    // Re-attach on every (re)start — a session replacement brings a fresh
+    // pi instance with its own event bus.
+    viewer.attach(pi.events, { onRosterChange: scheduleRosterBroadcast, log });
     // Refresh the thinking-display default on every (re)start: the owner
     // may have toggled hideThinkingBlock in Pi's settings since.
     thinkingDefaultExpanded = pi.getSettings().hideThinkingBlock !== true;
@@ -372,6 +466,11 @@ export default function (pi: ExtensionAPI) {
       log("info", "no bridge config at ~/.config/pitether/bridge.json; extension idle");
       return;
     }
+    // Seed the replay buffer from the (resumed) session's entries BEFORE
+    // any client can connect: session_history is a full substitution, so
+    // an empty buffer would wipe the client's transcript on reconnect.
+    // Fresh sessions have no message entries — the seed is a no-op.
+    seedHistory(history, (ctx.sessionManager?.getEntries?.() ?? []) as unknown[], newId);
     log(
       "info",
       `relay ${config.relayUrl} room ${config.room}` +
@@ -393,6 +492,13 @@ export default function (pi: ExtensionAPI) {
           clients.set(control.client, { sealed: false });
           // Full substitution replay for the (re)connecting client.
           sendToClient(control.client, history.replay());
+          // Subagents roster snapshot (session-scoped; empty +
+          // supported:false until pi-subagents announces itself).
+          sendToClient(control.client, {
+            type: "subagents_list",
+            supported: viewer.isSupported,
+            agents: viewer.agents(),
+          });
           // Mirror the session's active thinking level so the client's
           // picker shows reality instead of defaulting to "off".
           const level = piRef?.getThinkingLevel();
@@ -441,6 +547,9 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("session_shutdown", async (event) => {
+    // Child shutdowns are no-ops — a subagent ending its session must
+    // never stop the main relay connection.
+    if (!ownership.isOwner(pi)) return;
     const reason = (event as { reason?: string }).reason;
     if (reason === "new" || reason === "resume" || reason === "fork") {
       // Session replacement (e.g. the pitether "new" action): the relay
@@ -448,7 +557,13 @@ export default function (pi: ExtensionAPI) {
       // not session-scoped — keep them alive and only drop the mirror.
       // Tearing the connection down here would strand connected clients
       // (they keep sealing frames for keys the fresh connection never saw).
+      // The replacement session starts with a fresh pi instance, so arm
+      // the one-shot rebinding that lets its session_start re-claim.
+      ownership.markReplacement();
       history.clear();
+      // The subagents roster belongs to the outgoing session: the fresh
+      // pi instance re-attaches (and re-discovers) from scratch.
+      viewer.reset();
       ctxRef = null;
       return;
     }
@@ -457,11 +572,14 @@ export default function (pi: ExtensionAPI) {
     clients.clear();
     started = false;
     ctxRef = null;
+    viewer.reset();
+    ownership.release();
   });
 
   // ---- outbound mirror ----
 
   pi.on("agent_start", async () => {
+    if (!ownership.isOwner(pi)) return;
     queue.markBusy();
     broadcastBusy();
   });
@@ -469,6 +587,7 @@ export default function (pi: ExtensionAPI) {
   // Thinking level changed anywhere (Pi terminal UI, keybinding, model
   // switch, our own thinking_set): keep remote pickers in sync.
   pi.on("thinking_level_select", async (event) => {
+    if (!ownership.isOwner(pi)) return;
     const level = (event as { level?: string }).level;
     const effective = piRef?.getThinkingLevel() ?? level;
     if (typeof effective === "string") {
@@ -477,6 +596,7 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("message_update", async (event, _ctx) => {
+    if (!ownership.isOwner(pi)) return;
     const update = (event as { assistantMessageEvent?: { type?: string; delta?: string } })
       .assistantMessageEvent;
     if (update?.type === "text_delta" && typeof update.delta === "string" && update.delta.length > 0) {
@@ -494,6 +614,7 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("message_end", async (event, _ctx) => {
+    if (!ownership.isOwner(pi)) return;
     const message = (
       event as {
         message?: {
@@ -542,6 +663,7 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("tool_execution_start", async (event, _ctx) => {
+    if (!ownership.isOwner(pi)) return;
     const e = event as { toolCallId?: string; toolName?: string; args?: unknown };
     broadcast(
       {
@@ -555,6 +677,7 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("tool_execution_end", async (event, _ctx) => {
+    if (!ownership.isOwner(pi)) return;
     const e = event as {
       toolCallId?: string;
       toolName?: string;
@@ -589,6 +712,7 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("agent_settled", async (event, _ctx) => {
+    if (!ownership.isOwner(pi)) return;
     const aborted = Boolean((event as { aborted?: boolean }).aborted);
     broadcast({ type: "agent_done", aborted });
     queue.markIdleAndDrain(emitPrompt);
@@ -597,26 +721,9 @@ export default function (pi: ExtensionAPI) {
 
   // Internal/preview messages must never leak to the LLM.
   pi.on("context", (event: ContextEvent) => {
+    if (!ownership.isOwner(pi)) return;
     const filtered = filterContext(event.messages as Array<{ customType?: string }>);
     if (filtered.length === event.messages.length) return;
     return { messages: filtered as ContextEvent["messages"] };
   });
-}
-
-function extractText(content: unknown): string {
-  if (typeof content === "string") return content;
-  if (Array.isArray(content)) {
-    return content
-      .filter((c): c is { type: "text"; text: string } => {
-        const block = c as { type?: string; text?: string };
-        return block?.type === "text" && typeof block.text === "string";
-      })
-      .map((c) => c.text)
-      .join("");
-  }
-  return "";
-}
-
-function truncate(s: string, max: number): string {
-  return s.length > max ? `${s.slice(0, max)}…` : s;
 }

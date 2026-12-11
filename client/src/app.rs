@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::OnceLock;
 
-use gloo_timers::callback::Timeout;
+use gloo_timers::callback::{Interval, Timeout};
 use leptos::prelude::*;
 // Typed HTML element markers for `NodeRef<_>` (the underlying widget type
 // is web_sys::HtmlInputElement / HtmlTextAreaElement).
@@ -17,7 +17,10 @@ use web_sys::{HtmlInputElement, Notification, NotificationOptions, WebSocket};
 
 use pitether_protocol::messages::{Action, WireImage};
 
-use crate::state::{AuthInfo, ConnStatus, DiffKind, Driver, Effect, backoff_delay};
+use crate::state::{
+    AuthInfo, ConnStatus, DiffKind, Driver, Effect, SubagentBlock, backoff_delay,
+    group_subagent_entries,
+};
 
 const READY_STATE_OPEN: u16 = 1;
 
@@ -445,6 +448,22 @@ fn App() -> impl IntoView {
     // every state change — chunks, busy flags, anything — which is both a
     // focus-killer and, once a history replay lands, an update storm.
     let logged_in = Memo::new(move |_| driver().with(|d| d.session.auth.is_some()));
+    // Jump to the latest message whenever a full history replay lands
+    // (session selection, reconnect, F5): the replay replaces the whole
+    // transcript, so without this the view sits at the top of up to 500
+    // events. Deferred one tick so the DOM has committed the new turns.
+    leptos::prelude::Effect::new(move |prev: Option<u64>| {
+        let (applied, turns) =
+            driver().with(|d| (d.session.history_applied, d.session.turns.len()));
+        if Some(applied) != prev && turns > 0 {
+            // A fresh replay/reconnect always re-arms follow mode: the
+            // user just asked to see this session, so start at the
+            // bottom and stay pinned there.
+            follow_mode().set(true);
+            Timeout::new(0, scroll_turns_to_bottom).forget();
+        }
+        applied
+    });
     view! {
         <div class="app">
             <StatusBar />
@@ -905,6 +924,27 @@ fn ChatView() -> impl IntoView {
                     >
                         "/"
                     </button>
+                    <SubagentsButton />
+                    <button
+                        type="button"
+                        class="slash"
+                        title="Reload session resources (extensions, skills, themes, settings) — same as Pi's /reload, via the extension API"
+                        on:click=move |_| {
+                            // Bridge command, not the built-in `/reload`: Pi's
+                            // built-in lives in the interactive-mode command
+                            // layer and is not in `pi.getCommands()`, so the
+                            // run_command path would reject it. The bridge's
+                            // pitether-reload command calls ctx.reload().
+                            if let Some(frame) = driver_mut(|d| {
+                                d.send_run_command("pitether-reload").ok().flatten()
+                            })
+                            {
+                                send_on_socket(frame);
+                            }
+                        }
+                    >
+                        "⟳"
+                    </button>
                     <button type="submit">"Send"</button>
                 </div>
             </form>
@@ -914,6 +954,375 @@ fn ChatView() -> impl IntoView {
                 textarea_ref=textarea_ref
             />
         </main>
+    }
+}
+
+// ---- subagents viewer ----
+
+/// Live-refresh cadence for a running agent's transcript. pi-subagents
+/// exposes no token-level child stream — per-message granularity (the
+/// bridge re-parses the agent's session file) is the v1 limit.
+const SUBAGENT_POLL_MS: u32 = 2000;
+
+/// Composer button for the subagents viewer: `🤖` with a badge count of
+/// running agents. Rendered only when the bridge reports pi-subagents
+/// support AND the session ran at least one agent — otherwise invisible
+/// (the graceful-degradation path).
+#[component]
+fn SubagentsButton() -> impl IntoView {
+    let open = RwSignal::new(false);
+    view! {
+        {move || {
+            let (supported, agents) = driver().with(|d| {
+                (d.session.subagents_supported, d.session.subagents.clone())
+            });
+            if !supported || agents.is_empty() {
+                return ().into_any();
+            }
+            let running = agents
+                .iter()
+                .filter(|a| a.status == "running" || a.status == "queued")
+                .count();
+            view! {
+                <button
+                    type="button"
+                    class="slash subagents-btn"
+                    title="Subagents that ran in this session"
+                    on:click=move |_| open.set(true)
+                >
+                    "🤖"
+                    {if running > 0 {
+                        Some(view! { <span class="subagent-badge">{format!(" {running}")}</span> })
+                    } else {
+                        None
+                    }}
+                </button>
+            }
+            .into_any()
+        }}
+        // Mounted ONCE, outside the reactive closure above. The closure
+        // tracks the whole Driver, so it re-runs on every state update;
+        // a modal instantiated inside it would be torn down and re-created
+        // each time, and every fresh instance's open-effect (prev=None,
+        // open=true) writes to the driver — re-triggering the closure and
+        // re-mounting again: a self-sustaining loop that freezes the tab.
+        // The modal hides itself while `open` is false, so mounting it
+        // unconditionally is safe.
+        <SubagentsModal open=open />
+    }
+}
+
+/// Status chip styling for a roster status string (pi-subagents passes its
+/// own vocabulary through: running/queued/completed/error/stopped/aborted).
+fn subagent_status(status: &str) -> (String, &'static str) {
+    let class = match status {
+        "running" => "subagent-status running",
+        "queued" => "subagent-status wait",
+        "completed" => "subagent-status done",
+        "error" | "stopped" | "aborted" => "subagent-status error",
+        _ => "subagent-status",
+    };
+    let label = match status {
+        "error" => "failed",
+        other => other,
+    };
+    (label.to_string(), class)
+}
+
+/// "72s" / "3m05s" from milliseconds.
+fn fmt_duration(ms: u64) -> String {
+    let s = ms / 1000;
+    if s < 60 {
+        format!("{s}s")
+    } else {
+        format!("{}m{:02}s", s / 60, s % 60)
+    }
+}
+
+/// Subagents modal: roster list (tap an agent to open its transcript) or
+/// the transcript view for the selected agent. Refreshes the roster on
+/// open; while the selected agent is still running, re-requests its
+/// transcript every ~2s (live while it streams).
+#[component]
+fn SubagentsModal(open: RwSignal<bool>) -> impl IntoView {
+    // Esc closes (same pattern as the closed-sessions modal).
+    let _esc = leptos::leptos_dom::helpers::window_event_listener(
+        leptos::ev::keydown,
+        move |ev: web_sys::KeyboardEvent| {
+            if open.get_untracked() && ev.key() == "Escape" {
+                close_subagents(open);
+            }
+        },
+    );
+
+    // Live refresh: guarded every tick, so one interval for the app's
+    // lifetime beats arming/cancelling timers on selection changes.
+    let _poll = Interval::new(SUBAGENT_POLL_MS, move || {
+        if !open.get_untracked() {
+            return;
+        }
+        let (selected, running) = driver().with(|d| {
+            (
+                d.session.subagent_selected.clone(),
+                d.session.subagent_running,
+            )
+        });
+        if let (Some(id), true) = (selected, running)
+            && let Some(frame) = driver_mut(|d| d.send_get_subagent(&id).ok().flatten())
+        {
+            send_on_socket(frame);
+        }
+    });
+
+    // On open: fresh roster, no stale selection.
+    leptos::prelude::Effect::new(move |prev: Option<bool>| {
+        let now = open.get();
+        if now && prev != Some(true) {
+            driver().update(|d| d.clear_subagent_selection());
+            if let Some(frame) = driver_mut(|d| d.send_list_subagents().ok().flatten()) {
+                send_on_socket(frame);
+            }
+        }
+        now
+    });
+
+    // Auto-scroll the transcript to the bottom as it grows.
+    leptos::prelude::Effect::new(move |prev: Option<usize>| {
+        let n = driver().with(|d| {
+            d.session.subagent_transcript.len()
+                + d.session
+                    .subagent_transcript
+                    .iter()
+                    .map(|e| e.text.as_ref().map_or(0, |t| t.len()))
+                    .sum::<usize>()
+        });
+        if prev.is_some() && open.get_untracked() {
+            scroll_to_bottom();
+        }
+        n
+    });
+
+    view! {
+        {move || {
+            if !open.get() {
+                return ().into_any();
+            }
+            let selected = driver().with(|d| d.session.subagent_selected.clone());
+            if selected.is_some() {
+                return subagent_transcript_view(open).into_any();
+            }
+            let (supported, agents) = driver().with(|d| {
+                (d.session.subagents_supported, d.session.subagents.clone())
+            });
+            view! {
+                <div class="modal-overlay" on:click=move |ev| {
+                    // Click on the backdrop (not the modal) closes.
+                    if ev.target() == ev.current_target() {
+                        close_subagents(open);
+                    }
+                }>
+                    <div class="modal subagents-modal" role="dialog" aria-label="Subagents">
+                        <div class="modal-title">
+                            {if supported { "Subagents — tap one to see its conversation" } else { "Subagents (pi-subagents not detected)" }}
+                        </div>
+                        <div class="cmd-list subagent-list">
+                            {if agents.is_empty() {
+                                Some(view! { <div class="cmd-empty">"no subagents ran in this session"</div> })
+                            } else {
+                                None
+                            }}
+                            {agents
+                                .into_iter()
+                                .map(|a| {
+                                    let id = a.id.clone();
+                                    let (label, status_class) = subagent_status(&a.status);
+                                    let active = a.status == "running" || a.status == "queued";
+                                    let nested = a.depth > 1 || a.parent_agent_id.is_some();
+                                    let in_workflow = a.workflow_id.is_some();
+                                    let tool_uses = a.tool_uses;
+                                    let duration = fmt_duration(a.duration_ms);
+                                    view! {
+                                        <div
+                                            class="cmd-row room-row"
+                                            on:click=move |_| select_subagent(id.clone())
+                                        >
+                                            <span class="cmd-name">{a.type_.clone()}</span>
+                                            <span class="cmd-desc">{a.description.clone()}</span>
+                                            {nested.then(|| view! { <span class="subagent-flag" title="Nested agent">"↳"</span> })}
+                                            {in_workflow.then(|| view! { <span class="subagent-flag" title="Workflow agent">"wf"</span> })}
+                                            {active
+                                                .then(|| view! { <span class="spinner" /> })}
+                                            <span class=status_class>{label}</span>
+                                            <span class="subagent-meta">{format!("{duration} · {tool_uses}🔧")}</span>
+                                        </div>
+                                    }
+                                })
+                                .collect_view()}
+                        </div>
+                        <div class="modal-actions">
+                            <button type="button" on:click=move |_| close_subagents(open)>
+                                "Close"
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            }
+            .into_any()
+        }}
+    }
+}
+
+fn close_subagents(open: RwSignal<bool>) {
+    open.set(false);
+    driver().update(|d| d.clear_subagent_selection());
+}
+
+/// Tap a roster row: select it and request its transcript (the ~2s poll
+/// takes over while it is still running).
+fn select_subagent(id: String) {
+    driver().update(|d| {
+        d.clear_subagent_selection();
+        d.session.subagent_selected = Some(id.clone());
+        // Optimistic running hint until the transcript frame lands.
+        d.session.subagent_running = d
+            .session
+            .subagents
+            .iter()
+            .any(|a| a.id == id && (a.status == "running" || a.status == "queued"));
+    });
+    if let Some(frame) = driver_mut(|d| d.send_get_subagent(&id).ok().flatten()) {
+        send_on_socket(frame);
+    }
+}
+
+/// The transcript view inside the subagents modal (selected agent).
+fn subagent_transcript_view(open: RwSignal<bool>) -> impl IntoView {
+    let (agent, transcript, running, truncated) = driver().with(|d| {
+        let selected = d.session.subagent_selected.clone();
+        (
+            selected
+                .as_ref()
+                .and_then(|id| d.session.subagents.iter().find(|a| &a.id == id).cloned()),
+            d.session.subagent_transcript.clone(),
+            d.session.subagent_running,
+            d.session.subagent_transcript_truncated,
+        )
+    });
+    let blocks = group_subagent_entries(&transcript);
+    let Some(agent) = agent else {
+        // Selection vanished mid-view (roster sweep): drop it OUTSIDE the
+        // reactive read (queue defers past this computation) so the next
+        // render falls back to the roster.
+        Timeout::new(0, move || driver().update(|d| d.clear_subagent_selection())).forget();
+        return ().into_any();
+    };
+    let title = agent.description.clone();
+    let (label, status_class) = subagent_status(&agent.status);
+    let has_file = agent.has_session_file;
+    let result = agent.result.clone();
+    let error = agent.error.clone();
+    let markdown = |text: String| crate::state::render_markdown(&text);
+    view! {
+        <div class="modal-overlay" on:click=move |ev| {
+            if ev.target() == ev.current_target() {
+                close_subagents(open);
+            }
+        }>
+            <div class="modal subagents-modal" role="dialog" aria-label="Subagent transcript">
+                <div class="modal-title subagent-transcript-title">
+                    <button
+                        type="button"
+                        class="subagent-back"
+                        title="Back to the roster"
+                        on:click=move |_| driver().update(|d| d.clear_subagent_selection())
+                    >
+                        "←"
+                    </button>
+                    <span class="cmd-name">{agent.type_.clone()}</span>
+                    <span>{title}</span>
+                    {running.then(|| view! { <span class="spinner" /> })}
+                    <span class=status_class>{label}</span>
+                </div>
+                <div class="cmd-list subagent-transcript">
+                    {if blocks.is_empty() {
+                        // No transcript: the roster's result/error summary
+                        // is all there is (session not persisted, or the
+                        // agent produced nothing readable).
+                        Some(if has_file {
+                            view! { <div class="cmd-empty">"transcript is empty"</div> }.into_any()
+                        } else if error.is_some() || result.is_some() {
+                            view! {
+                                <>
+                                    {result.map(|r| view! { <div class="msg assistant"><div inner_html=markdown(r) /></div> })}
+                                    {error.map(|e| view! { <div class="subagent-error">{e}</div> })}
+                                    <div class="cmd-empty">"no transcript — the agent's session was not persisted"</div>
+                                </>
+                            }
+                            .into_any()
+                        } else {
+                            view! { <div class="cmd-empty">"no transcript available"</div> }.into_any()
+                        })
+                    } else {
+                        None
+                    }}
+                    {blocks
+                        .into_iter()
+                        .map(|b| subagent_block_view(b))
+                        .collect_view()}
+                    {truncated.then(|| view! {
+                        <div class="cmd-empty">"transcript truncated (too long)"</div>
+                    })}
+                </div>
+                <div class="modal-actions">
+                    <button type="button" on:click=move |_| close_subagents(open)>
+                        "Close"
+                    </button>
+                </div>
+            </div>
+        </div>
+    }
+    .into_any()
+}
+
+/// One transcript block: reuses the main transcript's message/thinking/
+/// tool-call components wherever practical.
+fn subagent_block_view(block: SubagentBlock) -> impl IntoView {
+    match block {
+        SubagentBlock::UserText(text) => view! {
+            <div class="msg user"><p>{text}</p></div>
+        }
+        .into_any(),
+        SubagentBlock::AgentText(text) => {
+            let html = crate::state::render_markdown(&text);
+            view! { <div class="msg assistant"><div inner_html=html /></div> }.into_any()
+        }
+        SubagentBlock::Thinking(text) => view! { <CollapsibleThinking text=text /> }.into_any(),
+        SubagentBlock::ToolCall(tc) => view! { <ToolCallCard tc=tc /> }.into_any(),
+        SubagentBlock::Compaction(summary) => view! {
+            <div class="subagent-compaction">
+                "⟳ context compacted"
+                {summary.map(|s| view! { <div class="thinking-body">{s}</div> })}
+            </div>
+        }
+        .into_any(),
+    }
+}
+
+/// Collapsible thinking block (same chrome as the main transcript's).
+#[component]
+fn CollapsibleThinking(text: String) -> impl IntoView {
+    let default_expanded = driver().with_untracked(|d| d.session.thinking_default_expanded);
+    let (open_s, set_open) = signal(default_expanded);
+    let toggle = move |_| set_open.update(|v| *v = !*v);
+    view! {
+        <div class="thinking">
+            <div class="thinking-header" on:click=toggle>
+                {move || if open_s.get() { "▾ Thinking..." } else { "▸ Thinking..." }}
+            </div>
+            {move || open_s.get().then(|| view! {
+                <div class="thinking-body" on:click=toggle>{text.clone()}</div>
+            })}
+        </div>
     }
 }
 
@@ -1336,24 +1745,31 @@ fn BusyBar() -> impl IntoView {
 
 #[component]
 fn TurnList() -> impl IntoView {
-    // Auto-scroll to the bottom whenever content grows.
-    leptos::prelude::Effect::new(move |prev: Option<usize>| {
-        let n = driver().with(|d| {
-            d.session.turns.len()
-                + d.session
-                    .turns
-                    .iter()
-                    .map(|t| t.assistant.len())
-                    .sum::<usize>()
-        });
-        if prev.is_some() {
-            scroll_to_bottom();
+    // Follow mode: while new transcript content lands (`stream_seq`
+    // ticks) AND the user is near the bottom edge, keep the view pinned
+    // to the latest message. Scrolling up disengages (the `on:scroll`
+    // handler flips the flag off); scrolling back down re-engages.
+    // Deferred one tick so the DOM commits the new text first.
+    leptos::prelude::Effect::new(move |prev: Option<u64>| {
+        let (seq, turns) = driver().with(|d| (d.session.stream_seq, d.session.turns.len()));
+        if Some(seq) != prev && turns > 0 && follow_mode().get_untracked() {
+            Timeout::new(0, scroll_turns_to_bottom).forget();
         }
-        n
+        seq
     });
 
     view! {
-        <div class="turns">
+        <div
+            class="turns"
+            on:scroll=move |_| {
+                if let Some(doc) = window().document()
+                    && let Some(el) = doc.query_selector(".turns").ok().flatten()
+                {
+                    let dist = el.scroll_height() - el.scroll_top() - el.client_height();
+                    follow_mode().set(dist <= FOLLOW_PX);
+                }
+            }
+        >
             // Keyed on the turn id so a TurnCard instance (and its local
             // thinking-block expansion signal) survives streaming updates;
             // the card re-reads its turn reactively from the driver.
@@ -1374,6 +1790,33 @@ fn scroll_to_bottom() {
         && let Some(body) = doc.body()
     {
         let _ = body.scroll_into_view();
+    }
+}
+
+/// Follow-mode threshold: while the transcript's bottom edge is within
+/// this many pixels of the viewport bottom, live output keeps the view
+/// pinned to the latest message. Chosen over "95% of scrollHeight"
+/// (meaningless on long transcripts) and "last message fully visible"
+/// (flips false the instant a growing message's new text crosses the
+/// viewport, killing follow mid-stream).
+const FOLLOW_PX: i32 = 150;
+
+/// Whether live output should keep the transcript pinned to the bottom.
+/// Global like [`driver`] because both the scroll listener (TurnList) and
+/// the replay effect (App) need it.
+fn follow_mode() -> RwSignal<bool> {
+    static FOLLOW: OnceLock<RwSignal<bool>> = OnceLock::new();
+    *FOLLOW.get_or_init(|| RwSignal::new(true))
+}
+
+/// Scroll the main transcript to the latest message. The transcript's
+/// scroller is the `.turns` div (`overflow-y: auto`), NOT the body —
+/// [`scroll_to_bottom`] does not reach it.
+fn scroll_turns_to_bottom() {
+    if let Some(doc) = window().document()
+        && let Some(el) = doc.query_selector(".turns").ok().flatten()
+    {
+        let _ = el.set_scroll_top(el.scroll_height());
     }
 }
 
