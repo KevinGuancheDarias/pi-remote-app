@@ -34,8 +34,18 @@ pub use codec::{Frame, decode_frame, encode_frame};
 /// Default WS room for a single-user deployment.
 pub const DEFAULT_ROOM: &str = "default";
 
-/// Maximum accepted frame size (4 MiB) — covers image payloads.
-pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum accepted frame size (20 MiB), enforced by [`decode_frame`].
+/// Sized so a maximum image survives E2EE sealing: the wire form of an
+/// image inflates ~16/9× (base64 inside the JSON payload, then the sealed
+/// box base64'd again for the wire), so 10 MiB raw → ~17.8 MiB framed,
+/// plus envelope overhead.
+pub const MAX_FRAME_BYTES: usize = 20 * 1024 * 1024;
+
+/// Transport-level WebSocket message ceiling (32 MiB), deliberately ABOVE
+/// [`MAX_FRAME_BYTES`]: a frame between the two limits still reaches
+/// `decode_frame`, which rejects it with a proper `bad_frame` error frame
+/// (loud failure); only truly absurd frames die at the WS read layer.
+pub const TRANSPORT_MAX_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Maximum base64-decoded image size accepted by the bridge (10 MB raw).
 pub const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;

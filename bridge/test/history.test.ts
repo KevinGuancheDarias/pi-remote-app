@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 
 import {
   HistoryBuffer,
+  extractImages,
   extractThinking,
   isInternalMessage,
   isNoticeMessage,
@@ -190,8 +191,76 @@ test("seedHistory keeps a turn boundary for empty-text (attachment-style) user e
   // The image-only user entry still emits a (empty-text) user_message:
   // without it the answer would merge into a previous turn's card.
   assert.deepEqual(replay.events.map((e) => e.type), ["user_message", "agent_message"]);
-  assert.deepEqual((replay.events[0].payload as { data?: { text?: string } }).data, { text: "" });
+  // …and it carries the attachment itself, so the replay renders the
+  // image instead of an empty text bubble.
+  assert.deepEqual(
+    (replay.events[0].payload as { data?: { text?: string; images?: unknown } }).data,
+    { text: "", images: [{ data: "x", mime: "image/png" }] },
+  );
   assert.equal(replay.events[1].in_reply_to, "e1");
+});
+
+test("recordMessage carries user image attachments into the echo", () => {
+  const h = new HistoryBuffer();
+  h.recordMessage({
+    role: "user",
+    text: "look",
+    images: [{ data: "AAA", mime: "image/png" }],
+    timestamp: 1,
+  });
+  h.recordMessage({ role: "user", text: "plain", timestamp: 2 });
+  const replay = h.replay();
+  if (replay.type !== "session_history") throw new Error("unreachable");
+  assert.deepEqual(
+    (replay.events[0].payload as { data?: unknown }).data,
+    { text: "look", images: [{ data: "AAA", mime: "image/png" }] },
+  );
+  // Text-only turns omit the key entirely (older clients keep working).
+  assert.deepEqual((replay.events[1].payload as { data?: unknown }).data, { text: "plain" });
+});
+
+test("extractImages maps Pi image blocks to the wire form and skips malformed ones", () => {
+  assert.deepEqual(extractImages([{ type: "image", data: "x", mimeType: "image/png" }]), [
+    { data: "x", mime: "image/png" },
+  ]);
+  assert.deepEqual(
+    extractImages([
+      { type: "text", text: "hi" },
+      { type: "image", data: "", mimeType: "image/png" }, // empty data: skipped
+      { type: "image", data: "y" }, // no mime: skipped
+      { type: "image", data: "z", mimeType: "image/webp" },
+      "junk",
+      null,
+    ]),
+    [{ data: "z", mime: "image/webp" }],
+  );
+  assert.deepEqual(extractImages("plain string"), []);
+  assert.deepEqual(extractImages(undefined), []);
+});
+
+test("seedHistory carries image attachments from resumed session entries", () => {
+  const entries = [
+    {
+      type: "message",
+      id: "a",
+      timestamp: 1,
+      message: {
+        role: "user",
+        content: [
+          { type: "image", data: "IMG", mimeType: "image/jpeg" },
+          { type: "text", text: "what is this?" },
+        ],
+      },
+    },
+  ];
+  const h = new HistoryBuffer();
+  seedHistory(h, entries, idFactory("s"));
+  const replay = h.replay();
+  if (replay.type !== "session_history") throw new Error("unreachable");
+  assert.deepEqual(
+    (replay.events[0].payload as { data?: unknown }).data,
+    { text: "what is this?", images: [{ data: "IMG", mime: "image/jpeg" }] },
+  );
 });
 
 test("seedHistory truncates at turn boundaries, never mid-turn", () => {

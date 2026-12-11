@@ -5,13 +5,15 @@
  * replays `session_history` as a full substitution — the client replaces
  * its local cache with exactly this.
  */
-import type { AgentMsg, HistoryEvent } from "./wire.ts";
+import type { AgentMsg, HistoryEvent, WireImage } from "./wire.ts";
 
 export const MAX_HISTORY_EVENTS = 500;
 
 export interface MirrorMessage {
   role: "user" | "assistant";
   text: string;
+  /** Image attachments (user messages only), wire form `{data, mime}`. */
+  images?: WireImage[];
   in_reply_to?: string;
   timestamp: number;
 }
@@ -32,7 +34,13 @@ export class HistoryBuffer {
   recordMessage(msg: MirrorMessage): void {
     const payload: AgentMsg =
       msg.role === "user"
-        ? { type: "action_ok", action: "user_echo", data: { text: msg.text } }
+        ? {
+            type: "action_ok",
+            action: "user_echo",
+            // Images ride along so a reconnect replay keeps attachments;
+            // the key is omitted entirely for text-only turns.
+            data: { text: msg.text, ...(msg.images?.length ? { images: msg.images } : {}) },
+          }
         : { type: "agent_chunk", delta: msg.text };
     this.append({
       type: msg.role === "user" ? "user_message" : "agent_message",
@@ -108,6 +116,26 @@ export function extractText(content: unknown): string {
       .join("");
   }
   return "";
+}
+
+/** Extract image attachment blocks from message content, mapped to the
+ * wire form `{data, mime}` (Pi carries `{type:"image", data, mimeType}`).
+ * Malformed blocks are skipped defensively — the mirror never throws. */
+export function extractImages(content: unknown): WireImage[] {
+  if (!Array.isArray(content)) return [];
+  return content
+    .filter(
+      (c): c is { type: "image"; data: string; mimeType: string } => {
+        const block = c as { type?: string; data?: string; mimeType?: string };
+        return (
+          block?.type === "image" &&
+          typeof block.data === "string" &&
+          block.data.length > 0 &&
+          typeof block.mimeType === "string"
+        );
+      },
+    )
+    .map((c) => ({ data: c.data, mime: c.mimeType }));
 }
 
 /** Clamp a string to `max` chars with an ellipsis marker (live mirror cap). */
@@ -263,12 +291,16 @@ export function seedHistory(
         // its thinking/answer would merge into the previous turn's card.
         // Contentless (garbage) entries are skipped, as before.
         if (Array.isArray(m.content) || typeof m.content === "string") {
+          const text = extractText(m.content);
+          const images = extractImages(m.content);
           events.push({
             type: "user_message",
             payload: {
               type: "action_ok",
               action: "user_echo",
-              data: { text: extractText(m.content) },
+              // Attachments ride along (same shape as recordMessage) so a
+              // resumed session replays images, not just their text.
+              data: { text, ...(images.length ? { images } : {}) },
             },
           });
         }

@@ -8,6 +8,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased] — 1.3.0 (development)
 
+### Fixed
+
+- **Image sends no longer fail silently at the relay.** The protocol's image
+  cap (10 MB) and the relay's WebSocket frame cap (4 MiB) were out of step:
+  photos above ~2.25 MB passed client-side validation, then the relay killed
+  the connection with no error frame and the message was lost without a trace
+  (E2EE sealing inflates the wire form ~16/9×: base64 inside the JSON payload,
+  then the sealed box base64'd again for the wire). `MAX_FRAME_BYTES` is now
+  20 MiB — fits a sealed max-size image with room to spare — and the WS
+  transport ceiling sits above it, so oversized frames now get a loud
+  `bad_frame` error instead of a silent disconnect. Images above 10 MB are
+  still rejected client-side, before anything is sent.
+- **Reconnects no longer wipe the transcript.** `room_joined` unconditionally
+  cleared the local view, but on a same-room rejoin the bridge's history
+  replay and subagent roster frames can land before that control frame —
+  wiping exactly the data that just arrived. Only a genuine room change
+  invalidates local state now; the replay remains the authoritative
+  full substitution.
+- **History replays carry image attachments.** The bridge records user
+  messages with their `images` (both the live `message_end` mirror and the
+  session-resume seeder), and the client rebuilds them on replay — previously
+  attachments silently vanished from the transcript after any reconnect.
+  Images-only messages (no text) are now recorded in the live mirror too,
+  matching the seeder's turn-boundary behaviour.
+
 ## [1.2.0] - 2026-12-11
 
 ### Added

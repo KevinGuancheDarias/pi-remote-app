@@ -605,20 +605,28 @@ impl Driver {
                 bridge_x25519,
                 ..
             } => {
-                // Fresh room: local transcript is stale (the new bridge will
-                // replay its own history), and E2EE is per-room.
+                // A same-room rejoin (reconnect/resume) is NOT a fresh
+                // room: the relay notifies the bridge at auth time, so the
+                // bridge's replay + roster frames can land BEFORE this
+                // control frame — wiping here would destroy exactly the
+                // data that just arrived (the replay is the authoritative
+                // full substitution either way). Only a genuine room change
+                // invalidates local state, and E2EE is per-room.
+                let same_room = self.session.auth.as_ref().is_some_and(|a| a.room == *room);
                 if let Some(auth) = &mut self.session.auth {
                     auth.room = room.clone();
                 }
-                self.session.turns.clear();
+                if !same_room {
+                    self.session.turns.clear();
+                    // Subagents are session-scoped too: the fresh bridge
+                    // pushes its own roster on connect.
+                    self.reset_subagents();
+                }
                 self.session.busy = false;
                 self.session.queued = 0;
                 // Commands belong to the old session: drop the stale list
                 // (the fresh bridge re-sends its own on RequestCommands).
                 self.session.commands.clear();
-                // Subagents are session-scoped too: the fresh bridge
-                // pushes its own roster on connect.
-                self.reset_subagents();
                 self.session.pending_room_join = false;
                 self.on_new_socket();
                 let mut effects = match &self.session.auth {
@@ -1010,6 +1018,20 @@ pub fn apply_history(session: &mut Session, events: &[HistoryEvent]) {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_string();
+                // Attachments ride in the echo's `data.images` (wire form
+                // `{data, mime}`); replays without the key simply rebuild
+                // text-only turns. Malformed entries are skipped.
+                let images = ev
+                    .payload
+                    .get("data")
+                    .and_then(|d| d.get("images"))
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| serde_json::from_value::<WireImage>(v.clone()).ok())
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 turns.push(Turn {
                     // User-message replay events carry no `in_reply_to`
                     // (the bridge records the user echo without one), so a
@@ -1023,7 +1045,7 @@ pub fn apply_history(session: &mut Session, events: &[HistoryEvent]) {
                         .clone()
                         .unwrap_or_else(|| format!("replay-{}", turns.len())),
                     user_text: text,
-                    images: Vec::new(),
+                    images,
                     thinking: String::new(),
                     assistant: String::new(),
                     tool_calls: Vec::new(),
@@ -1669,6 +1691,90 @@ mod tests {
         assert_eq!(d.session.turns[0].assistant, "one");
         assert_eq!(d.session.turns[1].user_text, "second");
         assert_eq!(d.session.turns[1].assistant, "two");
+    }
+
+    /// Regression: image attachments must survive reconnects — the bridge
+    /// records them in the user echo (`data.images`), and the replay has to
+    /// rebuild them or the transcript silently loses every attachment.
+    #[test]
+    fn apply_history_rebuilds_image_attachments() {
+        let mut d = Driver::new();
+        let events = vec![
+            HistoryEvent {
+                kind: "user_message".into(),
+                in_reply_to: None,
+                payload: json!({"type":"action_ok","action":"user_echo","data":{
+                    "text":"look","images":[{"data":"AAA","mime":"image/png"}]
+                }}),
+            },
+            HistoryEvent {
+                kind: "user_message".into(),
+                in_reply_to: None,
+                // Malformed attachment entries are skipped, not fatal.
+                payload: json!({"type":"action_ok","action":"user_echo","data":{
+                    "text":"broken","images":[{"data":"only-data"},{"nope":true}]
+                }}),
+            },
+            HistoryEvent {
+                kind: "user_message".into(),
+                in_reply_to: None,
+                // Text-only turns (no `images` key) still rebuild.
+                payload: json!({"type":"action_ok","action":"user_echo","data":{"text":"plain"}}),
+            },
+        ];
+        d.handle_text(&bridge_frame(
+            "h1",
+            None,
+            &json!({"type":"session_history","events":events,"truncated":false}),
+            None,
+        ));
+        assert_eq!(d.session.turns.len(), 3);
+        assert_eq!(d.session.turns[0].images.len(), 1);
+        assert_eq!(d.session.turns[0].images[0].data, "AAA");
+        assert_eq!(d.session.turns[0].images[0].mime, "image/png");
+        assert!(d.session.turns[1].images.is_empty());
+        assert!(d.session.turns[2].images.is_empty());
+    }
+
+    /// Regression: a same-room rejoin (reconnect/resume) must NOT wipe the
+    /// transcript — the relay notifies the bridge at auth time, so its
+    /// replay/roster frames can land BEFORE the room_joined control, and
+    /// the replay is the authoritative full substitution anyway. A genuine
+    /// room change still clears.
+    #[test]
+    fn room_joined_same_room_keeps_transcript() {
+        let mut d = Driver::new();
+        d.session.auth = Some(AuthInfo {
+            token: "tok".into(),
+            user: "kev".into(),
+            device_id: "dev".into(),
+            room: "default".into(),
+        });
+        d.send_user_message("hi", vec![]).unwrap();
+        assert_eq!(d.session.turns.len(), 1);
+
+        let joined = Frame::control(&Control::RoomJoined {
+            room: "default".into(),
+            bridge_x25519: None,
+            version: 1,
+        })
+        .unwrap();
+        d.handle_text(&pitether_protocol::encode_frame(&joined).unwrap());
+        assert_eq!(
+            d.session.turns.len(),
+            1,
+            "same-room rejoin must not wipe the transcript"
+        );
+
+        let moved = Frame::control(&Control::RoomJoined {
+            room: "other".into(),
+            bridge_x25519: None,
+            version: 1,
+        })
+        .unwrap();
+        d.handle_text(&pitether_protocol::encode_frame(&moved).unwrap());
+        assert_eq!(d.session.turns.len(), 0, "room change must clear");
+        assert_eq!(d.session.auth.as_ref().unwrap().room, "other");
     }
 
     /// The view layer pins the transcript to the bottom on `stream_seq`

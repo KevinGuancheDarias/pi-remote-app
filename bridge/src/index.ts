@@ -30,6 +30,7 @@ import { SessionOwnership } from "./ownership.ts";
 import { MessageQueue, type Delivery } from "./queue.ts";
 import {
   HistoryBuffer,
+  extractImages,
   extractText,
   extractThinking,
   isInternalMessage,
@@ -656,8 +657,12 @@ export default function (pi: ExtensionAPI) {
       }
     } else if (message.role === "user") {
       const text = extractText(message.content);
-      if (text) {
-        history.recordMessage({ role: "user", text, timestamp: Date.now() });
+      const images = extractImages(message.content);
+      // Record text-only AND images-only turns: the seeder keeps
+      // images-only entries (turn boundary without text), and skipping
+      // them here would make the live mirror and a resumed replay diverge.
+      if (text || images.length) {
+        history.recordMessage({ role: "user", text, images, timestamp: Date.now() });
       }
     }
   });

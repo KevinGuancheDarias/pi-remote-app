@@ -64,7 +64,7 @@ pub async fn ws_handler(
     ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
     State(relay): State<Arc<Relay>>,
 ) -> impl IntoResponse {
-    ws.max_message_size(Relay::max_message_size())
+    ws.max_message_size(Relay::transport_max_message_size())
         .on_upgrade(move |socket| handle_socket(socket, relay, peer.ip()))
 }
 

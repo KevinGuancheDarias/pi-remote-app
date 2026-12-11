@@ -24,7 +24,7 @@ use axum::extract::ws::Message;
 use tokio::sync::{Mutex, mpsc};
 
 use pitether_protocol::frames::Control;
-use pitether_protocol::{Frame, MAX_FRAME_BYTES, encode_frame};
+use pitether_protocol::{Frame, TRANSPORT_MAX_MESSAGE_BYTES, encode_frame};
 use store::Store;
 
 pub use ratelimit::LoginRateLimiter;
@@ -324,8 +324,11 @@ impl Relay {
         self.limiter.lock().await
     }
 
-    pub fn max_message_size() -> usize {
-        MAX_FRAME_BYTES
+    /// Tungstenite read ceiling: sits ABOVE `MAX_FRAME_BYTES` so oversized
+    /// frames reach `decode_frame` and get a loud `bad_frame` error frame
+    /// instead of dying silently at the WS read layer.
+    pub fn transport_max_message_size() -> usize {
+        TRANSPORT_MAX_MESSAGE_BYTES
     }
 }
 

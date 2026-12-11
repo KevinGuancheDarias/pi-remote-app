@@ -152,6 +152,20 @@ mod tests {
         assert!(decode_frame(&line).is_err());
     }
 
+    /// The frame cap must fit the largest permitted image even after E2EE
+    /// sealing: base64 inside the JSON payload (~4/3), then the sealed box
+    /// base64'd again for the wire (~4/3) → ~16/9 total, plus envelope
+    /// slack. Regression guard for the silent-drop bug where a 4 MiB frame
+    /// cap met a 10 MiB image cap and phones' photos died at the relay.
+    #[test]
+    fn frame_cap_fits_sealed_max_image() {
+        let sealed_wire = crate::MAX_IMAGE_BYTES * 16 / 9;
+        assert!(sealed_wire + 64 * 1024 < crate::MAX_FRAME_BYTES);
+        // The transport ceiling sits above the frame cap so oversized
+        // frames get a loud bad_frame error instead of a silent WS kill.
+        const { assert!(crate::TRANSPORT_MAX_MESSAGE_BYTES > crate::MAX_FRAME_BYTES) };
+    }
+
     #[test]
     fn malformed_frame_rejected() {
         assert!(decode_frame("not json").is_err());
