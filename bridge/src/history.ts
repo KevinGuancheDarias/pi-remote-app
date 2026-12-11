@@ -32,6 +32,14 @@ export class HistoryBuffer {
 
   /** Record a finalized message (from message_end). */
   recordMessage(msg: MirrorMessage): void {
+    // Assistant text of a later message in the SAME turn gets a "\n\n"
+    // paragraph break: the client accumulates a turn's assistant text
+    // into one flat string, so without it consecutive messages (and the
+    // streamed blocks between them) run together mid-sentence.
+    const text =
+      msg.role === "assistant" && msg.text && needsParagraphBreak(this.events, msg.in_reply_to)
+        ? `\n\n${msg.text}`
+        : msg.text;
     const payload: AgentMsg =
       msg.role === "user"
         ? {
@@ -41,7 +49,7 @@ export class HistoryBuffer {
             // the key is omitted entirely for text-only turns.
             data: { text: msg.text, ...(msg.images?.length ? { images: msg.images } : {}) },
           }
-        : { type: "agent_chunk", delta: msg.text };
+        : { type: "agent_chunk", delta: text };
     this.append({
       type: msg.role === "user" ? "user_message" : "agent_message",
       in_reply_to: msg.in_reply_to,
@@ -101,8 +109,9 @@ export class HistoryBuffer {
 
 /**
  * Join the text blocks of an assistant/user message content (plain string
- * or multimodal content array). Lenient by design: unknown/malformed shapes
- * yield "" instead of throwing.
+ * or multimodal content array) with paragraph breaks, so separate blocks
+ * render as separate paragraphs client-side. Lenient by design:
+ * unknown/malformed shapes yield "" instead of throwing.
  */
 export function extractText(content: unknown): string {
   if (typeof content === "string") return content;
@@ -113,9 +122,33 @@ export function extractText(content: unknown): string {
         return block?.type === "text" && typeof block.text === "string";
       })
       .map((c) => c.text)
-      .join("");
+      .join("\n\n");
   }
   return "";
+}
+
+/**
+ * Paragraph-break rule shared by the live recorder (HistoryBuffer)
+ * and the resume seeder (seedHistory): an assistant-text event about to
+ * be appended after `events` needs a "\n\n" prefix when the most recent
+ * assistant text recorded for the SAME turn (same `in_reply_to`) was
+ * non-empty. Thinking / tool-request / tool-result events in between do
+ * not reset the rule — they don't touch the client's flat assistant
+ * string — but a `user_message` boundary ends the previous turn's run.
+ */
+export function needsParagraphBreak(
+  events: readonly HistoryEvent[],
+  inReplyTo: string | undefined,
+): boolean {
+  for (let i = events.length - 1; i >= 0; i--) {
+    const ev = events[i];
+    if (ev.type === "user_message") return false;
+    if (ev.type !== "agent_message") continue;
+    if (ev.in_reply_to !== inReplyTo) return false;
+    const delta = (ev.payload as { delta?: unknown }).delta;
+    return typeof delta === "string" && delta.length > 0;
+  }
+  return false;
 }
 
 /** Extract image attachment blocks from message content, mapped to the
@@ -254,10 +287,16 @@ export function seedHistory(
   const events: HistoryEvent[] = [];
   const flushPendingText = (): void => {
     if (!pendingText) return;
+    // Same paragraph-break rule as the live recordMessage path, applied
+    // to the locally-built events (which end up recorded verbatim via
+    // recordEvent), so a resumed replay matches the live mirror exactly.
+    const delta = needsParagraphBreak(events, turnId)
+      ? `\n\n${pendingText.text}`
+      : pendingText.text;
     events.push({
       type: "agent_message",
       in_reply_to: turnId,
-      payload: { type: "agent_chunk", delta: pendingText.text },
+      payload: { type: "agent_chunk", delta },
     });
     pendingText = null;
   };

@@ -96,6 +96,16 @@ let thinkingDefaultExpanded = false;
 const clients = new Map<string, ClientSession>();
 /** Current turn correlation id (seeded from the user_message envelope). */
 let currentTurnId: string | undefined;
+/**
+ * True once the current turn has streamed assistant text. When a later
+ * `text_start` arrives while this is set, the bridge broadcasts a
+ * "\n\n" separator chunk first: clients accumulate a turn's assistant
+ * text into one flat string, so without the marker consecutive text
+ * blocks / assistant messages of the same turn (the normal case around
+ * tool calls) would run together mid-sentence. Reset whenever the turn
+ * id rotates or the session is replaced.
+ */
+let turnStreamedText = false;
 let started = false;
 
 /**
@@ -204,6 +214,8 @@ const emitPrompt = (item: PromptItem, delivery: Delivery): boolean => {
     }
   }
   currentTurnId = item.env.id;
+  // A fresh turn: the paragraph-break marker state starts clean.
+  turnStreamedText = false;
   try {
     if (!piRef) throw new Error("extension not attached");
     piRef.sendUserMessage(
@@ -551,6 +563,11 @@ export default function (pi: ExtensionAPI) {
     // Child shutdowns are no-ops — a subagent ending its session must
     // never stop the main relay connection.
     if (!ownership.isOwner(pi)) return;
+    // Session replacement (new/resume/fork) or full teardown: the flag is
+    // per-turn state of the outgoing session and must not leak into the
+    // next one (a stale true would prefix the first text block with a
+    // stray separator).
+    turnStreamedText = false;
     const reason = (event as { reason?: string }).reason;
     if (reason === "new" || reason === "resume" || reason === "fork") {
       // Session replacement (e.g. the pitether "new" action): the relay
@@ -600,8 +617,15 @@ export default function (pi: ExtensionAPI) {
     if (!ownership.isOwner(pi)) return;
     const update = (event as { assistantMessageEvent?: { type?: string; delta?: string } })
       .assistantMessageEvent;
+    if (update?.type === "text_start" && turnStreamedText) {
+      // New text block in a turn that already streamed text: mark the
+      // boundary BEFORE any content of the new block, so the client's
+      // flat accumulator renders paragraphs instead of one blob.
+      broadcast({ type: "agent_chunk", delta: "\n\n" }, currentTurnId);
+    }
     if (update?.type === "text_delta" && typeof update.delta === "string" && update.delta.length > 0) {
       broadcast({ type: "agent_chunk", delta: update.delta }, currentTurnId);
+      turnStreamedText = true;
     }
     // Thinking deltas stream ALWAYS (display-only, never into the LLM
     // context): hideThinkingBlock only picks the client's default expansion.

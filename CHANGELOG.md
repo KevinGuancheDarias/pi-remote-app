@@ -10,6 +10,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Assistant text blocks no longer concatenate into one blob.** When a turn
+  produced several assistant messages or text blocks (the normal case around
+  tool calls), the bridge streamed/recorded them with no boundary marker and
+  the client — a dumb append-only consumer — glued them mid-sentence
+  ("…proposing a pattern.The state layer…") inside a single paragraph.
+  Bridge-only fix, no wire/protocol changes: the live mirror now broadcasts a
+  `"\n\n"` separator chunk when a `text_start` arrives in a turn that already
+  streamed text; `extractText` joins a message's text blocks with `"\n\n"`
+  instead of `""`; and both the live `message_end` recorder and the
+  session-resume seeder prepend `"\n\n"` to an assistant message's text when
+  the same turn already recorded non-empty assistant text (shared rule,
+  unit-tested for live/replay parity). Markdown collapses the extra blank
+  lines, so paragraphs render correctly live and after any reconnect replay.
 - **Image sends no longer fail silently at the relay.** The protocol's image
   cap (10 MB) and the relay's WebSocket frame cap (4 MiB) were out of step:
   photos above ~2.25 MB passed client-side validation, then the relay killed

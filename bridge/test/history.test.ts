@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import {
   HistoryBuffer,
   extractImages,
+  extractText,
   extractThinking,
   isInternalMessage,
   isNoticeMessage,
@@ -79,6 +80,209 @@ test("thinking history entry precedes the assistant text of the same turn", () =
   const thinking = replay.events[1];
   assert.equal(thinking.in_reply_to, "m1");
   assert.deepEqual(thinking.payload, { type: "thinking", text: "pondering..." });
+});
+
+// ---- paragraph breaks between streamed text blocks / messages ----
+
+test("extractText joins multiple text blocks with a paragraph break", () => {
+  // The regression: text blocks used to join with "", gluing separate
+  // paragraphs of one message into a single run-on block.
+  assert.equal(
+    extractText([{ type: "text", text: "first para" }, { type: "text", text: "second para" }]),
+    "first para\n\nsecond para",
+  );
+  // Single block / plain string pass through unchanged.
+  assert.equal(extractText([{ type: "text", text: "only" }]), "only");
+  assert.equal(extractText("plain string"), "plain string");
+  // Non-text blocks are skipped; joined blocks keep the break rule.
+  assert.equal(
+    extractText([
+      { type: "text", text: "a" },
+      { type: "image", data: "x", mimeType: "image/png" },
+      { type: "text", text: "b" },
+    ]),
+    "a\n\nb",
+  );
+  assert.equal(extractText(undefined), "");
+});
+
+test("recordMessage prepends a paragraph break between assistant messages of the same turn", () => {
+  const h = new HistoryBuffer();
+  h.recordMessage({ role: "user", text: "q", timestamp: 1 });
+  h.recordMessage({ role: "assistant", text: "first", in_reply_to: "m1", timestamp: 2 });
+  h.recordMessage({ role: "assistant", text: "second", in_reply_to: "m1", timestamp: 3 });
+  const replay = h.replay();
+  if (replay.type !== "session_history") throw new Error("unreachable");
+  assert.equal(replay.events.length, 3);
+  const deltas = replay.events
+    .filter((e) => e.type === "agent_message")
+    .map((e) => (e.payload as { delta: string }).delta);
+  assert.deepEqual(deltas, ["first", "\n\nsecond"]);
+});
+
+test("recordMessage does NOT prepend across turn boundaries", () => {
+  const h = new HistoryBuffer();
+  h.recordMessage({ role: "assistant", text: "turn one", in_reply_to: "m1", timestamp: 1 });
+  h.recordMessage({ role: "user", text: "q2", timestamp: 2 });
+  h.recordMessage({ role: "assistant", text: "turn two", in_reply_to: "m2", timestamp: 3 });
+  const replay = h.replay();
+  if (replay.type !== "session_history") throw new Error("unreachable");
+  const deltas = replay.events
+    .filter((e) => e.type === "agent_message")
+    .map((e) => (e.payload as { delta: string }).delta);
+  // A user_message between them ends the previous turn's run: no break.
+  assert.deepEqual(deltas, ["turn one", "turn two"]);
+  // …and a different in_reply_to never breaks even without a user entry.
+  const h2 = new HistoryBuffer();
+  h2.recordMessage({ role: "assistant", text: "a", in_reply_to: "x", timestamp: 1 });
+  h2.recordMessage({ role: "assistant", text: "b", in_reply_to: "y", timestamp: 2 });
+  const r2 = h2.replay();
+  if (r2.type !== "session_history") throw new Error("unreachable");
+  assert.deepEqual(
+    r2.events.map((e) => (e.payload as { delta: string }).delta),
+    ["a", "b"],
+  );
+});
+
+test("recordMessage prepends across thinking/tool events of the same turn", () => {
+  // The live tool-call interleaving: text -> tool request/result ->
+  // more text, all one turn. The tool events don't touch the client's
+  // flat assistant string, so the break rule looks past them.
+  const h = new HistoryBuffer();
+  h.recordMessage({ role: "user", text: "q", in_reply_to: "m1", timestamp: 1 });
+  h.recordMessage({ role: "assistant", text: "checking...", in_reply_to: "m1", timestamp: 2 });
+  h.recordEvent({
+    type: "tool_request",
+    in_reply_to: "m1",
+    payload: { type: "tool_request", tool_call_id: "c1", tool: "read", args: {} },
+  });
+  h.recordEvent({
+    type: "tool_result",
+    in_reply_to: "m1",
+    payload: { type: "tool_result", tool_call_id: "c1", result: "file" },
+  });
+  h.recordMessage({ role: "assistant", text: "all done.", in_reply_to: "m1", timestamp: 3 });
+  const replay = h.replay();
+  if (replay.type !== "session_history") throw new Error("unreachable");
+  const deltas = replay.events
+    .filter((e) => e.type === "agent_message")
+    .map((e) => (e.payload as { delta: string }).delta);
+  assert.deepEqual(deltas, ["checking...", "\n\nall done."]);
+});
+
+test("core invariant: live mirror and resumed replay produce identical text", () => {
+  // The regression this fix exists for: a turn with two assistant
+  // messages around a tool call must render the same whether it was
+  // streamed live (recordMessage path) or replayed from a resumed
+  // session's entries (seedHistory path).
+  const live = new HistoryBuffer();
+  live.recordMessage({ role: "user", text: "do the thing", in_reply_to: undefined, timestamp: 1 });
+  live.recordMessage({ role: "assistant", text: "Reading the file now.", in_reply_to: "t1", timestamp: 2 });
+  live.recordEvent({
+    type: "tool_request",
+    in_reply_to: "t1",
+    payload: { type: "tool_request", tool_call_id: "call_1", tool: "read", args: { path: "NOTES.md" } },
+  });
+  live.recordEvent({
+    type: "tool_result",
+    in_reply_to: "t1",
+    payload: { type: "tool_result", tool_call_id: "call_1", result: "file contents" },
+  });
+  live.recordMessage({ role: "assistant", text: "All done.", in_reply_to: "t1", timestamp: 3 });
+
+  const entries = [
+    {
+      type: "message",
+      timestamp: 1,
+      message: { role: "user", content: [{ type: "text", text: "do the thing" }] },
+    },
+    {
+      type: "message",
+      timestamp: 2,
+      message: {
+        role: "assistant",
+        content: [
+          { type: "text", text: "Reading the file now." },
+          { type: "toolCall", id: "call_1", name: "read", arguments: { path: "NOTES.md" } },
+        ],
+      },
+    },
+    {
+      type: "message",
+      timestamp: 2.5,
+      message: {
+        role: "toolResult",
+        toolCallId: "call_1",
+        toolName: "read",
+        content: [{ type: "text", text: "file contents" }],
+        isError: false,
+      },
+    },
+    {
+      type: "message",
+      timestamp: 3,
+      message: { role: "assistant", content: [{ type: "text", text: "All done." }] },
+    },
+  ];
+  const seeded = new HistoryBuffer();
+  seedHistory(seeded, entries, idFactory("t"));
+
+  const liveReplay = live.replay();
+  const seededReplay = seeded.replay();
+  if (liveReplay.type !== "session_history" || seededReplay.type !== "session_history") {
+    throw new Error("unreachable");
+  }
+  // Event ORDER differs by design (the seeder defers a message's text
+  // until after any trailing toolResult so the replay reads
+  // question -> tool call -> tool result -> answer), but the ACCUMULATED
+  // assistant text must be identical: both paths carry the "\n\n" break
+  // between the two messages of the turn.
+  const liveDeltas = liveReplay.events
+    .filter((e) => e.type === "agent_message")
+    .map((e) => (e.payload as { delta: string }).delta);
+  const seededDeltas = seededReplay.events
+    .filter((e) => e.type === "agent_message")
+    .map((e) => (e.payload as { delta: string }).delta);
+  assert.deepEqual(seededDeltas, liveDeltas);
+  assert.deepEqual(liveDeltas, ["Reading the file now.", "\n\nAll done."]);
+  // And the client's flat accumulator ends up with the exact same string.
+  assert.equal(seededDeltas.join(""), liveDeltas.join(""));
+  // Full parity for the agent_message events themselves (payload +
+  // correlation), independent of where they sit in the sequence.
+  assert.deepEqual(
+    seededReplay.events.filter((e) => e.type === "agent_message"),
+    liveReplay.events.filter((e) => e.type === "agent_message"),
+  );
+});
+
+test("seedHistory breaks within one message's text blocks via extractText", () => {
+  // A resumed assistant message carrying two text blocks: the recorded
+  // delta keeps the internal paragraph break AND a following message of
+  // the same turn gets its own break.
+  const entries = [
+    { type: "message", timestamp: 1, message: { role: "user", content: "q" } },
+    {
+      type: "message",
+      timestamp: 2,
+      message: {
+        role: "assistant",
+        content: [{ type: "text", text: "para one" }, { type: "text", text: "para two" }],
+      },
+    },
+    {
+      type: "message",
+      timestamp: 3,
+      message: { role: "assistant", content: [{ type: "text", text: "para three" }] },
+    },
+  ];
+  const h = new HistoryBuffer();
+  seedHistory(h, entries, idFactory("t"));
+  const replay = h.replay();
+  if (replay.type !== "session_history") throw new Error("unreachable");
+  const deltas = replay.events
+    .filter((e) => e.type === "agent_message")
+    .map((e) => (e.payload as { delta: string }).delta);
+  assert.deepEqual(deltas, ["para one\n\npara two", "\n\npara three"]);
 });
 
 test("clear wipes the buffer", () => {
