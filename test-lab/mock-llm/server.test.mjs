@@ -89,6 +89,51 @@ test("tool trigger emits a read tool call, then completes after the result", asy
   });
 });
 
+test("[SENDIMAGE] fires again in a session that already has tool results", async () => {
+  await withServer(async (base) => {
+    const post = async (messages) => {
+      const res = await fetch(`${base}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model: "mock-chat", stream: true, messages }),
+      });
+      return collectSse(await res.text());
+    };
+
+    // Dirty context: an older turn's tool result sits BEFORE the current
+    // [SENDIMAGE] user message. The plan must key off "tool result since the
+    // last user message", not "any tool result", or the call would be
+    // suppressed and the gate E2E (two [SENDIMAGE] turns in one context)
+    // would never exercise send_image a second time.
+    const dirty = [
+      { role: "user", content: "older turn [TOOL]" },
+      { role: "assistant", content: null, tool_calls: [{}] },
+      { role: "tool", tool_call_id: "call_mock_1", content: "file contents" },
+      { role: "assistant", content: "done" },
+      { role: "user", content: "please [SENDIMAGE] now" },
+    ];
+    const first = await post(dirty);
+    const toolCalls = first
+      .map((c) => c.choices[0].delta.tool_calls?.[0])
+      .filter(Boolean);
+    assert.ok(toolCalls.length >= 1, "send_image call expected despite older tool results");
+    assert.equal(toolCalls[0].function.name, "send_image");
+    assert.equal(first.at(-1).choices[0].finish_reason, "tool_calls");
+
+    // Second pass: this turn's tool result now sits after the last user
+    // message -> short completion, no new tool call.
+    const second = await post([
+      ...dirty,
+      { role: "assistant", content: null, tool_calls: [{}] },
+      { role: "tool", tool_call_id: "call_mock_1", content: "sent" },
+    ]);
+    const calls2 = second.map((c) => c.choices[0].delta.tool_calls?.[0]).filter(Boolean);
+    assert.equal(calls2.length, 0);
+    const full = second.map((c) => c.choices[0].delta.content ?? "").join("");
+    assert.ok(full.includes("Image sent to the user"));
+  });
+});
+
 test("non-streaming response shape", async () => {
   await withServer(async (base) => {
     const res = await fetch(`${base}/v1/chat/completions`, {

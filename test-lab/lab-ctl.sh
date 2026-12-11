@@ -5,13 +5,19 @@
 # the Playwright E2E suite; run.sh is a thin wrapper.
 #
 # Components:  mock | relay | pi | web | all
-# Verbs:       setup | start | stop | restart | kill | status | logs
+# Verbs:       setup | start | stop | restart | kill | status | logs |
+#              inject-rpc '<jsonl command>'   (send an RPC command to Pi)
 set -euo pipefail
 
 LAB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ART="$LAB_DIR/test-lab/.artifacts"
 RUN="$ART/run"
 LOGS="$ART/logs"
+# Pi's stdin is this FIFO (not process substitution) so `inject-rpc` can
+# write RPC commands into it from outside; a held-open writer keeps it from
+# ever EOF-ing (EOF would make Pi exit).
+PI_FIFO="$RUN/pi.stdin"
+PI_WRITER_PID="$RUN/pi-writer.pid"
 
 RELAY_PORT="${RELAY_PORT:-13075}"
 MOCK_PORT="${MOCK_PORT:-18099}"
@@ -91,6 +97,15 @@ status_one() {
   fi
 }
 
+# The FIFO's held-open writer lives outside Pi's process group (it is a
+# direct child of this script), so stop/kill must clean it up explicitly.
+stop_pi_writer() {
+  if [[ -f "$PI_WRITER_PID" ]]; then
+    kill "$(cat "$PI_WRITER_PID")" 2>/dev/null || true
+    rm -f "$PI_WRITER_PID"
+  fi
+}
+
 cmd_setup() {
   echo "[setup] building relay + pir"
   (cd "$LAB_DIR" && "$CARGO" build -p pitether-relay -p pir)
@@ -149,12 +164,23 @@ EOF
 # be exec'd), so each component is a plain argv array here.
 PI_CMD=(
   bash -c
-  # Keep stdin open (RPC mode reads JSONL commands; nothing writes to it in
-  # the lab, but EOF would make Pi exit). Process substitution (not a pipe)
-  # keeps the pid pointing at Pi's process group.
-  'cd "$1/workdir"; exec "$2" --mode rpc --no-session --model "mock/mock-chat" < <(tail -f /dev/null)'
-  _ "$ART" "$PI_BIN"
+  # stdin is the $PI_FIFO (see cmd_start pi for the writer setup): RPC mode
+  # reads JSONL commands from it, `inject-rpc` writes into it, and the
+  # held-open writer guarantees it never EOFs (EOF would make Pi exit).
+  'cd "$1/workdir"; exec "$2" --mode rpc --no-session --model "mock/mock-chat" < "$3"'
+  _ "$ART" "$PI_BIN" "$PI_FIFO"
 )
+
+# Prepare Pi's injectable stdin: a fresh FIFO plus a background writer that
+# holds the write end open forever. The writer's open() blocks until Pi
+# opens the read end, so starting it just before Pi is race-free (both are
+# backgrounded; the kernel pairs them as soon as both ends exist).
+start_pi_fifo() {
+  rm -f "$PI_FIFO"
+  mkfifo "$PI_FIFO"
+  tail -f /dev/null >"$PI_FIFO" 2>/dev/null &
+  echo $! >"$PI_WRITER_PID"
+}
 
 cmd_start() {
   local target="${1:-all}"
@@ -162,7 +188,10 @@ cmd_start() {
     mock) start_bg mock node "$LAB_DIR/test-lab/mock-llm/server.mjs" ;;
     relay) start_bg relay "$LAB_DIR/target/debug/pir" relay run \
       --data-dir "$ART/data" --bind "127.0.0.1:${RELAY_PORT}" ;;
-    pi) start_bg pi "${PI_CMD[@]}" ;;
+    pi)
+      start_pi_fifo
+      start_bg pi "${PI_CMD[@]}"
+      ;;
     web) start_bg web env STATIC_PORT="$WEB_PORT" \
       STATIC_ROOT="$LAB_DIR/client/dist" node "$LAB_DIR/test-lab/static-server.mjs" ;;
     all)
@@ -182,17 +211,34 @@ cmd_stop() {
   case "$target" in
     mock) stop_one mock ;;
     relay) stop_one relay ;;
-    pi) stop_one pi ;;
+    pi) stop_one pi; stop_pi_writer ;;
     web) stop_one web ;;
     all)
       # Stop in reverse start order.
-      stop_one web; stop_one pi; stop_one relay; stop_one mock
+      stop_one web; stop_one pi; stop_pi_writer; stop_one relay; stop_one mock
       ;;
     *) echo "unknown component: $target" >&2; exit 2 ;;
   esac
 }
 
-cmd_kill() { kill_group "${1:?component required}" "-KILL"; }
+cmd_kill() {
+  local component="${1:?component required}"
+  kill_group "$component" "-KILL"
+  if [[ "$component" == "pi" ]]; then stop_pi_writer; fi
+}
+
+# Send one RPC command (a single JSONL record, no trailing newline needed)
+# to the running lab Pi's stdin. Used by the E2E suite to simulate a
+# LOCAL-initiated turn (input event source "rpc") without a browser.
+cmd_inject_rpc() {
+  local line="${1:?usage: lab-ctl.sh inject-rpc '<jsonl command>'}"
+  if [[ ! -p "$PI_FIFO" ]]; then
+    echo "[inject-rpc] pi stdin FIFO missing at $PI_FIFO — start the lab first" >&2
+    exit 1
+  fi
+  printf '%s\n' "$line" >"$PI_FIFO"
+  echo "[inject-rpc] injected"
+}
 
 cmd_status() {
   for c in mock relay pi web; do status_one "$c"; done
@@ -213,5 +259,6 @@ case "$verb" in
   kill) cmd_kill "${target:?component required}" ;;
   status) cmd_status ;;
   logs) cmd_logs "${target:?component required}" ;;
+  inject-rpc) cmd_inject_rpc "${2:?usage: lab-ctl.sh inject-rpc '<jsonl command>'}" ;;
   *) echo "unknown verb: $verb" >&2; exit 2 ;;
 esac

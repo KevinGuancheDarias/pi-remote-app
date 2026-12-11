@@ -47,6 +47,26 @@ function sawToolResult(messages) {
   return messages.some((m) => m.role === "tool");
 }
 
+/**
+ * True when a tool result arrived AFTER the most recent user message —
+ * i.e. the current turn's tool call already came back. Unlike sawToolResult
+ * (any tool result in the whole conversation), this stays correct when the
+ * same trigger is fired again in a session that already has tool results in
+ * its history (e.g. the send_image gate E2E fires [SENDIMAGE] twice in one
+ * context: the first turn's result must not suppress the second turn's call).
+ */
+function sawToolResultSinceLastUser(messages) {
+  let lastUser = -1;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (messages[i].role === "user") {
+      lastUser = i;
+      break;
+    }
+  }
+  if (lastUser < 0) return false;
+  return messages.slice(lastUser + 1).some((m) => m.role === "tool");
+}
+
 function planFor(messages) {
   const text = lastUserText(messages);
   if (text.includes("[TOOL]")) {
@@ -62,7 +82,9 @@ function planFor(messages) {
   if (text.includes("[SENDIMAGE]")) {
     // The bridge-registered send_image tool: first pass emits the call,
     // then a short completion once the (text-only) tool result arrives.
-    return sawToolResult(messages)
+    // "Since the last user message" (not "anywhere in history") so a second
+    // [SENDIMAGE] turn in an already-tool-using session still fires the call.
+    return sawToolResultSinceLastUser(messages)
       ? { kind: "text", text: "Image sent to the user. All done.", delay: WORD_DELAY_MS }
       : {
           kind: "tool",
