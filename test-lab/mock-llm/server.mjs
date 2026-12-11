@@ -21,6 +21,10 @@ const CANNED_REPLY =
 const CANNED_TOOL_DONE = "Tool result received. The read worked. All done.";
 const TOOL_NAME = "read";
 const TOOL_ARGS = { path: "NOTES.md" };
+// Shared convention with e2e/agent-images.spec.js: the spec writes a valid
+// PNG to this path before triggering [SENDIMAGE] / [IMGREAD]; the mock
+// references it in the tool-call args (it cannot know when the file lands).
+const E2E_IMAGE_PATH = "/tmp/pitether-e2e-image.png";
 
 let reqSeq = 0;
 
@@ -53,6 +57,30 @@ function planFor(messages) {
           tool: TOOL_NAME,
           args: TOOL_ARGS,
           lead: "Reading the file now. ",
+        };
+  }
+  if (text.includes("[SENDIMAGE]")) {
+    // The bridge-registered send_image tool: first pass emits the call,
+    // then a short completion once the (text-only) tool result arrives.
+    return sawToolResult(messages)
+      ? { kind: "text", text: "Image sent to the user. All done.", delay: WORD_DELAY_MS }
+      : {
+          kind: "tool",
+          tool: "send_image",
+          args: { path: E2E_IMAGE_PATH, caption: "e2e chart" },
+          lead: "Sending the image now. ",
+        };
+  }
+  if (text.includes("[IMGREAD]")) {
+    // Pi's read tool returns image content blocks for image files — the
+    // bridge's passive mirroring must surface them on the tool card.
+    return sawToolResult(messages)
+      ? { kind: "text", text: "Image read. All done.", delay: WORD_DELAY_MS }
+      : {
+          kind: "tool",
+          tool: TOOL_NAME,
+          args: { path: E2E_IMAGE_PATH },
+          lead: "Reading the image now. ",
         };
   }
   if (text.includes("[SLOW]")) {

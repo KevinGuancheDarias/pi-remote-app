@@ -8,7 +8,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased] — 1.3.0 (development)
 
+### Added
+
+- **Images in the remote UI, both directions.** The PWA now renders image
+  attachments as real thumbnails (click to enlarge in a lightbox) in the
+  transcript — user uploads from the replayed history included, not just the
+  old "{n} image(s)" hint — and the agent can send images back to the phone:
+  a new `send_image` tool (registered by the bridge) pushes an existing image
+  file to the connected clients out-of-band (only the path + caption enter
+  the LLM context; the tool result stays text-only), and image blocks inside
+  any tool result (e.g. `read` on a picture, codemode image generation) are
+  mirrored onto the tool card automatically. Wire protocol is additive
+  (MINOR): a new `agent_image` frame and an optional `images` field on
+  `tool_result`, both carried through history replay. Outbound images are
+  validated with the same strict rules as inbound attachments (≤10 MB,
+  jpeg/png/webp/gif) and budgeted per frame so sealed boxes stay under the
+  relay's frame ceiling.
+
 ### Fixed
+
+- **Tool cards survive relay-restart replays.** The bridge broadcast
+  `tool_request` but never recorded it in the in-memory history buffer,
+  so a reconnect replay carried `tool_result` (and `agent_image`) events
+  with nothing to attach them to and the whole tool card vanished from
+  the transcript. The start handler now mirrors the broadcast into the
+  buffer like every other event (the session-resume seed already
+  re-emitted them from the session file — only the buffer had the gap).
 
 - **Assistant text blocks no longer concatenate into one blob.** When a turn
   produced several assistant messages or text blocks (the normal case around

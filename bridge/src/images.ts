@@ -7,6 +7,20 @@ import type { WireImage } from "./wire.ts";
 export const MAX_IMAGE_BYTES = 10 * 1024 * 1024; // 10 MB raw
 export const IMAGE_MIME_WHITELIST = ["image/jpeg", "image/png", "image/webp", "image/gif"] as const;
 
+/** File extension → mime for the `send_image` tool's path sniffing (the
+ * wire whitelist in mirror; anything not listed is rejected). */
+export const IMAGE_MIME_BY_EXT: Record<string, string> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+};
+
+/** Max image blocks mirrored out of a single tool result. The real budget
+ * is bytes (below); this caps pathological many-tiny-image results. */
+export const MAX_RESULT_IMAGES = 4;
+
 export type ImageValidation =
   | { ok: true; image: WireImage }
   | { ok: false; error: string };
@@ -50,4 +64,35 @@ export function validateImages(images: unknown): { ok: true; images: WireImage[]
     out.push(v.image);
   }
   return { ok: true, images: out };
+}
+
+/**
+ * Extract + validate image blocks from a tool result's content array
+ * (Pi carries `{type:"image", data, mimeType}`), mapped to the wire form
+ * `{data, mime}`. This is the passive-mirroring path: tools that produce
+ * images (e.g. `read` on a picture, codemode image generation) surface on
+ * the remote clients without the agent doing anything special.
+ *
+ * Budget: at most {@link MAX_RESULT_IMAGES} images and a combined raw size
+ * of {@link MAX_IMAGE_BYTES} — one sealed max image fits the relay's frame
+ * ceiling (~16/9× inflation), so the per-frame total must not exceed the
+ * inbound cap either. Blocks beyond the budget, malformed blocks, and
+ * disallowed mimes are skipped defensively — the mirror never throws.
+ */
+export function extractToolResultImages(content: unknown): WireImage[] {
+  if (!Array.isArray(content)) return [];
+  const out: WireImage[] = [];
+  let budget = MAX_IMAGE_BYTES;
+  for (const c of content) {
+    if (out.length >= MAX_RESULT_IMAGES) break;
+    const block = c as { type?: unknown; data?: unknown; mimeType?: unknown } | null;
+    if (block === null || typeof block !== "object" || block.type !== "image") continue;
+    const v = validateImage({ data: block.data, mime: block.mimeType });
+    if (!v.ok) continue;
+    const size = decodedSize(v.image.data);
+    if (size > budget) continue;
+    budget -= size;
+    out.push(v.image);
+  }
+  return out;
 }

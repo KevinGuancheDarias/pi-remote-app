@@ -39,6 +39,12 @@ pub struct ToolCall {
     pub result: Option<String>,
     pub error: Option<String>,
     pub done: bool,
+    /// Image blocks produced by the call: either mirrored from the tool
+    /// result (`tool_result.images`) or sent out-of-band by the bridge's
+    /// `send_image` tool (`agent_image` frame). Empty for text-only calls.
+    pub images: Vec<WireImage>,
+    /// Caption for the `send_image` frame, when it carried one.
+    pub caption: Option<String>,
 }
 
 impl ToolCall {
@@ -784,6 +790,8 @@ impl Driver {
                     result: None,
                     error: None,
                     done: false,
+                    images: Vec::new(),
+                    caption: None,
                 });
                 self.session.stream_seq += 1;
                 Vec::new()
@@ -792,6 +800,7 @@ impl Driver {
                 tool_call_id,
                 result,
                 error,
+                images,
             } => {
                 let turn = self.session.turn_for(in_reply_to);
                 if let Some(tc) = turn
@@ -803,7 +812,40 @@ impl Driver {
                     tc.result = result;
                     tc.error = error;
                     tc.done = true;
+                    // Only overwrite when the frame carries images: a
+                    // `send_image` call's result is text-only and must not
+                    // wipe the pixels its `agent_image` frame already
+                    // attached (the two arrive out of order by design).
+                    if let Some(imgs) = images {
+                        tc.images = imgs;
+                    }
                 }
+                self.session.stream_seq += 1;
+                Vec::new()
+            }
+            AgentMsg::AgentImage {
+                tool_call_id,
+                images,
+                caption,
+            } => {
+                let turn = self.session.turn_for(in_reply_to);
+                // Correlated by tool call id; the bridge broadcasts this
+                // DURING execute(), so the call is typically still running
+                // — match by id regardless of `done`.
+                if let Some(tc) = turn
+                    .tool_calls
+                    .iter_mut()
+                    .rev()
+                    .find(|tc| tc.id == tool_call_id)
+                {
+                    tc.images.extend(images);
+                    if caption.is_some() {
+                        tc.caption = caption;
+                    }
+                }
+                // A tool call we've never seen (shouldn't happen: the
+                // tool_request always precedes execution) is dropped
+                // defensively rather than inventing a card for it.
                 self.session.stream_seq += 1;
                 Vec::new()
             }
@@ -1099,6 +1141,8 @@ pub fn apply_history(session: &mut Session, events: &[HistoryEvent]) {
                         result: None,
                         error: None,
                         done: false,
+                        images: Vec::new(),
+                        caption: None,
                     });
                 }
             }
@@ -1114,12 +1158,55 @@ pub fn apply_history(session: &mut Session, events: &[HistoryEvent]) {
                     .get("error")
                     .and_then(Value::as_str)
                     .map(str::to_string);
+                // Mirrors the live arm: only overwrite images when the
+                // recorded result carries them, so a text-only result
+                // never wipes an `agent_image` attachment.
+                let images = ev
+                    .payload
+                    .get("images")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| serde_json::from_value::<WireImage>(v.clone()).ok())
+                            .collect::<Vec<WireImage>>()
+                    });
                 if let (Some(turn), Some(id)) = (turns.last_mut(), id)
                     && let Some(tc) = turn.tool_calls.iter_mut().rev().find(|tc| tc.id == id)
                 {
                     tc.result = result;
                     tc.error = error;
                     tc.done = true;
+                    if let Some(imgs) = images {
+                        tc.images = imgs;
+                    }
+                }
+            }
+            "agent_image" => {
+                // Mirror of the live AgentImage arm: attach to the tool
+                // call the bridge correlated the image with.
+                let id = ev.payload.get("tool_call_id").and_then(Value::as_str);
+                let images = ev
+                    .payload
+                    .get("images")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| serde_json::from_value::<WireImage>(v.clone()).ok())
+                            .collect::<Vec<WireImage>>()
+                    })
+                    .unwrap_or_default();
+                let caption = ev
+                    .payload
+                    .get("caption")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                if let (Some(turn), Some(id)) = (turns.last_mut(), id)
+                    && let Some(tc) = turn.tool_calls.iter_mut().rev().find(|tc| tc.id == id)
+                {
+                    tc.images.extend(images);
+                    if caption.is_some() {
+                        tc.caption = caption;
+                    }
                 }
             }
             _ => {}
@@ -1159,6 +1246,10 @@ pub fn group_subagent_entries(entries: &[WireSubagentEntry]) -> Vec<SubagentBloc
                     result: None,
                     error: None,
                     done: false,
+                    // Subagent transcripts carry no image blocks (the
+                    // wire shape has none); keep the shape uniform.
+                    images: Vec::new(),
+                    caption: None,
                 };
                 if !tc.id.is_empty() {
                     tool_index.insert(tc.id.clone(), blocks.len());
@@ -1188,6 +1279,8 @@ pub fn group_subagent_entries(entries: &[WireSubagentEntry]) -> Vec<SubagentBloc
                         result,
                         error,
                         done: true,
+                        images: Vec::new(),
+                        caption: None,
                     })),
                 }
             }
@@ -1396,6 +1489,116 @@ mod tests {
         assert_eq!(turn.tool_calls.len(), 1);
         assert!(turn.tool_calls[0].is_complete());
         assert_eq!(turn.tool_calls[0].result.as_deref(), Some("file.txt"));
+    }
+
+    /// `agent_image` frames attach their pixels (and caption) to the tool
+    /// call they correlate with — including while the call is still
+    /// running (the bridge broadcasts during `execute`). A follow-up
+    /// text-only `tool_result` must NOT wipe them: `send_image` results
+    /// carry no images by design, and the two frames race by design.
+    #[test]
+    fn agent_image_attaches_to_tool_call_and_survives_text_result() {
+        let mut d = Driver::new();
+        d.handle_text(&bridge_frame(
+            "a1",
+            None,
+            &json!({"type":"tool_request","tool_call_id":"tc1","tool":"send_image","args":{"path":"/tmp/x.png"}}),
+            None,
+        ));
+        d.handle_text(&bridge_frame(
+            "a2",
+            None,
+            &json!({"type":"agent_image","tool_call_id":"tc1",
+                    "images":[{"data":"AAEC","mime":"image/png"}],"caption":"the chart"}),
+            None,
+        ));
+        // Still running: image is attached, call not done.
+        assert_eq!(d.session.turns[0].tool_calls[0].images.len(), 1);
+        assert_eq!(
+            d.session.turns[0].tool_calls[0].caption.as_deref(),
+            Some("the chart")
+        );
+        assert!(!d.session.turns[0].tool_calls[0].is_complete());
+        d.handle_text(&bridge_frame(
+            "a3",
+            None,
+            &json!({"type":"tool_result","tool_call_id":"tc1","result":"image sent"}),
+            None,
+        ));
+        let tc = &d.session.turns[0].tool_calls[0];
+        assert!(tc.is_complete());
+        assert_eq!(
+            tc.images.len(),
+            1,
+            "text-only result must not wipe agent_image pixels"
+        );
+        assert_eq!(tc.caption.as_deref(), Some("the chart"));
+    }
+
+    /// Passive mirroring: a `tool_result` carrying `images` fills the tool
+    /// call's image list (e.g. codemode-generated picture books).
+    #[test]
+    fn tool_result_carries_images() {
+        let mut d = Driver::new();
+        d.handle_text(&bridge_frame(
+            "m1",
+            None,
+            &json!({"type":"tool_request","tool_call_id":"tc9","tool":"codemode","args":{}}),
+            None,
+        ));
+        d.handle_text(&bridge_frame(
+            "m2",
+            None,
+            &json!({"type":"tool_result","tool_call_id":"tc9","result":"ok",
+                    "images":[{"data":"AAE=","mime":"image/jpeg"}]}),
+            None,
+        ));
+        let tc = &d.session.turns[0].tool_calls[0];
+        assert_eq!(tc.images.len(), 1);
+        assert_eq!(tc.images[0].mime, "image/jpeg");
+        assert!(tc.caption.is_none());
+    }
+
+    /// Replay parity: `agent_image` and image-carrying `tool_result`
+    /// history events rebuild the same tool-call state the live frames
+    /// produce (and a text-only result after an agent_image stays a no-op).
+    #[test]
+    fn apply_history_rebuilds_tool_images() {
+        let mut d = Driver::new();
+        let events = vec![
+            HistoryEvent {
+                kind: "user_message".into(),
+                in_reply_to: None,
+                payload: json!({"type":"action_ok","action":"user_echo","data":{"text":"plot it"}}),
+            },
+            HistoryEvent {
+                kind: "tool_request".into(),
+                in_reply_to: Some("t1".into()),
+                payload: json!({"type":"tool_request","tool_call_id":"tc1","tool":"send_image","args":{"path":"/tmp/x.png"}}),
+            },
+            HistoryEvent {
+                kind: "agent_image".into(),
+                in_reply_to: Some("t1".into()),
+                payload: json!({"type":"agent_image","tool_call_id":"tc1",
+                                "images":[{"data":"AAEC","mime":"image/png"}],"caption":"the chart"}),
+            },
+            HistoryEvent {
+                kind: "tool_result".into(),
+                in_reply_to: Some("t1".into()),
+                payload: json!({"type":"tool_result","tool_call_id":"tc1","result":"image sent"}),
+            },
+        ];
+        d.handle_text(&bridge_frame(
+            "h1",
+            None,
+            &json!({"type":"session_history","events":events,"truncated":false}),
+            None,
+        ));
+        let tc = &d.session.turns[0].tool_calls[0];
+        assert_eq!(tc.images.len(), 1);
+        assert_eq!(tc.images[0].data, "AAEC");
+        assert_eq!(tc.caption.as_deref(), Some("the chart"));
+        assert!(tc.is_complete());
     }
 
     #[test]

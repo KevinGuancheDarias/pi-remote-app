@@ -476,6 +476,7 @@ fn App() -> impl IntoView {
                 }
             }}
             <ErrorBar />
+            <LightboxOverlay />
         </div>
     }
 }
@@ -1820,6 +1821,60 @@ fn scroll_turns_to_bottom() {
     }
 }
 
+/// The lightbox image being enlarged: (mime, base64 data), if any. Global
+/// like [`follow_mode`] because thumbnails (TurnCard, ToolCallCard) and the
+/// overlay (App root) live in separate components.
+fn lightbox() -> RwSignal<Option<(String, String)>> {
+    static LIGHTBOX: OnceLock<RwSignal<Option<(String, String)>>> = OnceLock::new();
+    *LIGHTBOX.get_or_init(|| RwSignal::new(None))
+}
+
+/// Grid of image attachments; clicking a thumbnail opens the lightbox.
+/// Shared by the user message (uploads) and tool cards (agent-sent or
+/// result-mirrored images).
+#[component]
+fn ImageGrid(images: Vec<WireImage>, caption: Option<String>) -> impl IntoView {
+    view! {
+        <div class="img-grid">
+            {images
+                .into_iter()
+                .map(|img| {
+                    let src = format!("data:{};base64,{}", img.mime, img.data);
+                    let (mime, data) = (img.mime, img.data);
+                    view! {
+                        <img
+                            class="thumb"
+                            src=src
+                            alt="image attachment"
+                            loading="lazy"
+                            on:click=move |_| lightbox().set(Some((mime.clone(), data.clone())))
+                        />
+                    }
+                })
+                .collect_view()}
+            {caption.map(|c| view! { <p class="hint img-caption">{c}</p> })}
+        </div>
+    }
+}
+
+/// Full-screen viewer for a lightbox image; click anywhere to close.
+/// Rendered once at the App root so it overlays the whole app.
+#[component]
+fn LightboxOverlay() -> impl IntoView {
+    let open = lightbox();
+    view! {
+        {move || {
+            open.get().map(|(mime, data)| {
+                view! {
+                    <div class="lightbox" on:click=move |_| lightbox().set(None)>
+                        <img src=format!("data:{mime};base64,{data}") alt="enlarged image" />
+                    </div>
+                }
+            })
+        }}
+    }
+}
+
 #[component]
 fn TurnCard(turn_id: String) -> impl IntoView {
     // Per-view expansion state for this turn's thinking block: initialized
@@ -1841,7 +1896,7 @@ fn TurnCard(turn_id: String) -> impl IntoView {
                     return ().into_any();
                 };
                 let user = turn.user_text.clone();
-                let n_images = turn.images.len();
+                let images = turn.images.clone();
                 let assistant = turn.assistant.clone();
                 let tool_calls = turn.tool_calls.clone();
                 let aborted = turn.aborted;
@@ -1851,7 +1906,7 @@ fn TurnCard(turn_id: String) -> impl IntoView {
                     <>
                     <div class="msg user">
                         <p>{user}</p>
-                        {if n_images > 0 { Some(view! { <p class="hint">{format!("{} image(s)", n_images)}</p> }) } else { None}}
+                        {if !images.is_empty() { Some(view! { <ImageGrid images=images caption=None /> }) } else { None}}
                     </div>
                     {(!thinking.is_empty()).then(|| view! {
                         <div class="thinking">
@@ -1902,6 +1957,8 @@ fn ToolCallCard(tc: crate::state::ToolCall) -> impl IntoView {
     let result = tc.result.clone();
     let error = tc.error.clone();
     let tool = tc.tool.clone();
+    let images = tc.images.clone();
+    let caption = tc.caption.clone();
 
     view! {
         <details class="tool">
@@ -1925,6 +1982,7 @@ fn ToolCallCard(tc: crate::state::ToolCall) -> impl IntoView {
             </pre>
             {result.map(|r| view! { <pre class="result">{r}</pre> })}
             {error.map(|e| view! { <pre class="result error">{e}</pre> })}
+            {(!images.is_empty()).then(|| view! { <ImageGrid images=images.clone() caption=caption.clone() /> })}
         </details>
     }
 }

@@ -16,7 +16,7 @@ pub struct WireImage {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct HistoryEvent {
     /// Event kind: `user_message` | `agent_chunk` | `thinking` |
-    /// `tool_request` | `tool_result` | `agent_done` | `error`.
+    /// `tool_request` | `tool_result` | `agent_image` | `agent_done` | `error`.
     #[serde(rename = "type")]
     pub kind: String,
     /// Turn correlation id.
@@ -93,13 +93,30 @@ pub enum AgentMsg {
         tool: String,
         args: serde_json::Value,
     },
-    /// A tool call finished (display-only).
+    /// A tool call finished (display-only). `images` carries image blocks
+    /// the tool's result produced (passive mirroring — e.g. codemode image
+    /// generation); absent for text-only results. The bridge caps the
+    /// total so a sealed frame fits the relay's frame ceiling.
     ToolResult {
         tool_call_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         result: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        images: Option<Vec<WireImage>>,
+    },
+    /// An image the agent intentionally sent to the client (the bridge's
+    /// `send_image` tool). Correlated by `tool_call_id` so the client
+    /// renders it inside that tool's card; the pixels travel out-of-band
+    /// (the tool's own result stays text-only, keeping the LLM context
+    /// small). `images` is capped by the bridge so a sealed frame fits the
+    /// relay's frame ceiling.
+    AgentImage {
+        tool_call_id: String,
+        images: Vec<WireImage>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caption: Option<String>,
     },
     /// The turn (or the whole run) finished.
     AgentDone {
@@ -326,6 +343,62 @@ mod tests {
                 default_expanded: false
             }
         );
+    }
+
+    #[test]
+    fn tool_result_with_images_roundtrip() {
+        let m = AgentMsg::ToolResult {
+            tool_call_id: "tc1".into(),
+            result: Some("done".into()),
+            error: None,
+            images: Some(vec![WireImage {
+                data: "AAEC".into(),
+                mime: "image/png".into(),
+            }]),
+        };
+        let json = serde_json::to_string(&m).unwrap();
+        assert!(json.contains("\"images\":[{\"data\":\"AAEC\",\"mime\":\"image/png\"}]"));
+        assert_eq!(serde_json::from_str::<AgentMsg>(&json).unwrap(), m);
+        // Text-only results omit the key entirely.
+        let bare = AgentMsg::ToolResult {
+            tool_call_id: "tc2".into(),
+            result: None,
+            error: Some("boom".into()),
+            images: None,
+        };
+        let json = serde_json::to_string(&bare).unwrap();
+        assert!(!json.contains("images"));
+        assert_eq!(serde_json::from_str::<AgentMsg>(&json).unwrap(), bare);
+    }
+
+    #[test]
+    fn agent_image_roundtrip() {
+        let m = AgentMsg::AgentImage {
+            tool_call_id: "tc1".into(),
+            images: vec![
+                WireImage {
+                    data: "AAEC".into(),
+                    mime: "image/png".into(),
+                },
+                WireImage {
+                    data: "AAE=".into(),
+                    mime: "image/jpeg".into(),
+                },
+            ],
+            caption: Some("the chart".into()),
+        };
+        let json = serde_json::to_string(&m).unwrap();
+        assert!(json.starts_with(r#"{"type":"agent_image","tool_call_id":"tc1""#));
+        assert_eq!(serde_json::from_str::<AgentMsg>(&json).unwrap(), m);
+        // Caption omitted when None; missing caption defaults to None.
+        let bare = AgentMsg::AgentImage {
+            tool_call_id: "tc2".into(),
+            images: vec![],
+            caption: None,
+        };
+        let json = serde_json::to_string(&bare).unwrap();
+        assert!(!json.contains("caption"));
+        assert_eq!(serde_json::from_str::<AgentMsg>(&json).unwrap(), bare);
     }
 
     #[test]

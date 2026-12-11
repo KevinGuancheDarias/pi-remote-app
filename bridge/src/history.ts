@@ -6,6 +6,7 @@
  * its local cache with exactly this.
  */
 import type { AgentMsg, HistoryEvent, WireImage } from "./wire.ts";
+import { extractToolResultImages } from "./images.ts";
 
 export const MAX_HISTORY_EVENTS = 500;
 
@@ -385,14 +386,23 @@ export function seedHistory(
 
       if (m.role === "toolResult") {
         const text = toolResultText(m.content);
+        // Passive mirroring parity: the live tool_execution_end path
+        // attaches result image blocks to the tool_result event; the seed
+        // must produce the same payload or a resumed replay would drop
+        // them (same extractor, same budget).
+        const images = extractToolResultImages(m.content);
         const toolCallId = String(m.toolCallId ?? "");
         events.push({
           type: "tool_result",
           in_reply_to: turnId,
-          payload:
-            m.isError === true
-              ? { type: "tool_result", tool_call_id: toolCallId, error: text || "tool error" }
-              : { type: "tool_result", tool_call_id: toolCallId, result: truncate(text, 4000) },
+          payload: {
+            type: "tool_result",
+            tool_call_id: toolCallId,
+            ...(m.isError === true
+              ? { error: text || "tool error" }
+              : { result: truncate(text, 4000) }),
+            ...(images.length ? { images } : {}),
+          },
         });
         continue;
       }

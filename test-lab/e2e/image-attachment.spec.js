@@ -111,7 +111,9 @@ test.describe("image attachments", () => {
   test("small image (~0.3 MB) travels end-to-end and gets a reply", async ({ page }) => {
     await login(page);
     await attachAndSend(page, IMG_SMALL, "describe this");
-    await expect(page.locator(".msg.user").last()).toContainText("1 image(s)");
+    // The user message renders the attachment as a real thumbnail (the
+    // old "{n} image(s)" hint is gone — see agent-images.spec.js).
+    await expect(page.locator(".msg.user").last().locator("img.thumb")).toHaveCount(1);
     await expect(page.locator(".msg.assistant").last()).toContainText(
       "Hello from the mock LLM",
       { timeout: 30_000 },
@@ -124,7 +126,7 @@ test.describe("image attachments", () => {
   test("large image (~5 MB) travels end-to-end and gets a reply", async ({ page }) => {
     await login(page);
     await attachAndSend(page, IMG_BIG, "describe this");
-    await expect(page.locator(".msg.user").last()).toContainText("1 image(s)");
+    await expect(page.locator(".msg.user").last().locator("img.thumb")).toHaveCount(1);
     await expect(page.locator(".msg.assistant").last()).toContainText(
       "Hello from the mock LLM",
       { timeout: 30_000 },
@@ -140,7 +142,7 @@ test.describe("image attachments", () => {
   test("max-size image (~9.9 MB) travels end-to-end", async ({ page }) => {
     await login(page);
     await attachAndSend(page, IMG_MAX, "describe this");
-    await expect(page.locator(".msg.user").last()).toContainText("1 image(s)");
+    await expect(page.locator(".msg.user").last().locator("img.thumb")).toHaveCount(1);
     await expect(page.locator(".msg.assistant").last()).toContainText(
       "Hello from the mock LLM",
       { timeout: 60_000 },
@@ -181,6 +183,6 @@ test.describe("image attachments", () => {
     await page.waitForSelector(".dot.ok", { timeout: 60_000 });
     const pic = page.locator(".msg.user", { hasText: "remember this pic" });
     await expect(pic).toBeVisible({ timeout: 30_000 });
-    await expect(pic).toContainText("1 image(s)");
+    await expect(pic.locator("img.thumb")).toHaveCount(1);
   });
 });

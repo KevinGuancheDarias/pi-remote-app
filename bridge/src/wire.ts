@@ -141,7 +141,8 @@ export type AgentMsg =
   | { type: "thinking_chunk"; delta: string }
   | { type: "thinking_config"; default_expanded: boolean }
   | { type: "tool_request"; tool_call_id: string; tool: string; args: unknown }
-  | { type: "tool_result"; tool_call_id: string; result?: string; error?: string }
+  | { type: "tool_result"; tool_call_id: string; result?: string; error?: string; images?: WireImage[] }
+  | { type: "agent_image"; tool_call_id: string; images: WireImage[]; caption?: string }
   | { type: "agent_done"; aborted?: boolean }
   | { type: "busy_state"; busy: boolean; queued?: number }
   | { type: "thinking_level"; level: string }

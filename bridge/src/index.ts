@@ -1,7 +1,9 @@
 /**
  * PiTether bridge — a minimal pipe between a live Pi session and the
- * PiTether relay. Runs inside Pi as an extension (Node/jiti); zero runtime
- * deps (Node 22 global WebSocket + node:crypto).
+ * PiTether relay. Runs inside Pi as an extension (Node/jiti); no runtime
+ * deps beyond Node 22 globals (WebSocket, node:crypto, node:fs) and
+ * typebox for the send_image tool schema (resolved from the extension's
+ * node_modules, exactly like Pi's own bundled extensions).
  *
  * Inbound:  user_message (steer when busy, queue-drained at agent_settled),
  *           cancel, actions (compact/new/model_set/thinking_set/list_models/
@@ -23,6 +25,9 @@ import type {
   ExtensionAPI,
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import { readFile } from "node:fs/promises";
+import { extname, resolve as resolvePath } from "node:path";
 
 import { loadConfig, type BridgeConfig } from "./config.ts";
 import { RelayConnection } from "./connection.ts";
@@ -39,7 +44,7 @@ import {
   seedHistory,
   truncate,
 } from "./history.ts";
-import { validateImages } from "./images.ts";
+import { validateImage, validateImages, IMAGE_MIME_BY_EXT, extractToolResultImages } from "./images.ts";
 import { SubagentViewer } from "./subagents.ts";
 import { openJson, sealJson, sharedSecret } from "./crypto.ts";
 import {
@@ -448,6 +453,86 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
+  // The agent's route to the phone: an out-of-band image push. Only the
+  // path + caption enter the LLM context — the tool result stays text-only
+  // and the pixels ride a dedicated `agent_image` frame, validated with the
+  // same strict rules as inbound attachments (size cap + mime whitelist).
+  pi.registerTool({
+    name: "send_image",
+    label: "Send Image",
+    description:
+      "Send an image file to the remote PiTether user (phone/web). The file must already exist on " +
+      "disk — create it first (write/bash/codemode). The path and caption are all the conversation " +
+      "sees; the image itself is delivered out-of-band to the connected clients. Accepted: jpeg, " +
+      "png, webp, gif up to 10 MB.",
+    promptSnippet: "send_image {path, caption?} — push an existing image file to the remote user.",
+    promptGuidelines: [
+      "Use send_image when showing an image serves the user better than describing it (a plot, screenshot, or generated picture they asked to see, or one that clarifies your answer). Pass an existing file path; PiTether validates it (≤10 MB, jpeg/png/webp/gif) and delivers it to the remote clients.",
+    ],
+    parameters: Type.Object({
+      path: Type.String({
+        description: "Path to an existing image file (absolute, or relative to the session cwd).",
+      }),
+      caption: Type.Optional(
+        Type.String({ description: "Optional caption shown with the image on the remote client." }),
+      ),
+    }),
+    async execute(toolCallId, params, _signal, _onUpdate, ctx) {
+      // Child sessions (pi-subagents) never push to the owner's clients.
+      if (!ownership.isOwner(pi)) {
+        return {
+          content: [{ type: "text", text: "send_image: not available in this session" }],
+          details: {},
+        };
+      }
+      const abs = resolvePath(ctx.cwd, params.path);
+      let buf: Buffer;
+      try {
+        buf = await readFile(abs);
+      } catch {
+        return {
+          content: [{ type: "text", text: `send_image failed: cannot read ${params.path}` }],
+          details: {},
+        };
+      }
+      const ext = extname(abs).toLowerCase();
+      const mime = IMAGE_MIME_BY_EXT[ext];
+      if (!mime) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: `send_image failed: unsupported file type ${ext || "(none)"}; expected .png/.jpg/.jpeg/.webp/.gif`,
+            },
+          ],
+          details: {},
+        };
+      }
+      const validated = validateImage({ data: buf.toString("base64"), mime });
+      if (!validated.ok) {
+        return {
+          content: [{ type: "text", text: `send_image failed: ${validated.error}` }],
+          details: {},
+        };
+      }
+      const msg: AgentMsg = {
+        type: "agent_image",
+        tool_call_id: toolCallId,
+        images: [validated.image],
+        ...(params.caption ? { caption: params.caption } : {}),
+      };
+      broadcast(msg, currentTurnId);
+      // agent_image frames are bridge-generated, so a resumed session's
+      // file seed cannot re-emit them — record them in the replay buffer
+      // like any other mirrored event.
+      history.recordEvent({ type: "agent_image", in_reply_to: currentTurnId, payload: msg });
+      return {
+        content: [{ type: "text", text: `Image sent to the remote user: ${params.path}` }],
+        details: {},
+      };
+    },
+  });
+
   pi.on("session_start", async (_event, ctx) => {
     // Child detection FIRST, before touching any state: a subagent
     // session never claims ownership and never updates ctxRef /
@@ -694,15 +779,19 @@ export default function (pi: ExtensionAPI) {
   pi.on("tool_execution_start", async (event, _ctx) => {
     if (!ownership.isOwner(pi)) return;
     const e = event as { toolCallId?: string; toolName?: string; args?: unknown };
-    broadcast(
-      {
-        type: "tool_request",
-        tool_call_id: String(e.toolCallId ?? ""),
-        tool: String(e.toolName ?? ""),
-        args: e.args ?? {},
-      },
-      currentTurnId,
-    );
+    const msg: AgentMsg = {
+      type: "tool_request",
+      tool_call_id: String(e.toolCallId ?? ""),
+      tool: String(e.toolName ?? ""),
+      args: e.args ?? {},
+    };
+    broadcast(msg, currentTurnId);
+    // Record for replay parity: without this a relay-restart replay carries
+    // tool_result/agent_image events with no tool_request to attach them
+    // to, and the whole tool card vanishes from the transcript (the seed
+    // path re-emits tool_request from the session file, so only the
+    // in-memory buffer had this gap).
+    history.recordEvent({ type: "tool_request", in_reply_to: currentTurnId, payload: msg });
   });
 
   pi.on("tool_execution_end", async (event, _ctx) => {
@@ -717,27 +806,16 @@ export default function (pi: ExtensionAPI) {
       .filter((c) => c.type === "text" && typeof c.text === "string")
       .map((c) => c.text as string)
       .join("\n");
-    broadcast(
-      e.isError
-        ? {
-            type: "tool_result",
-            tool_call_id: String(e.toolCallId ?? ""),
-            error: text || "tool error",
-          }
-        : {
-            type: "tool_result",
-            tool_call_id: String(e.toolCallId ?? ""),
-            result: truncate(text, 4000),
-          },
-      currentTurnId,
-    );
-    history.recordEvent({
-      type: "tool_result",
-      in_reply_to: currentTurnId,
-      payload: e.isError
-        ? { type: "tool_result", tool_call_id: String(e.toolCallId ?? ""), error: text || "tool error" }
-        : { type: "tool_result", tool_call_id: String(e.toolCallId ?? ""), result: truncate(text, 4000) },
-    });
+    // Passive mirroring: image blocks in the result (e.g. `read` on a
+    // picture, codemode image generation) ride along to the clients; the
+    // count/byte budget lives in extractToolResultImages.
+    const images = extractToolResultImages(e.result?.content);
+    const base = { type: "tool_result" as const, tool_call_id: String(e.toolCallId ?? "") };
+    const payload: AgentMsg = e.isError
+      ? { ...base, error: text || "tool error", ...(images.length ? { images } : {}) }
+      : { ...base, result: truncate(text, 4000), ...(images.length ? { images } : {}) };
+    broadcast(payload, currentTurnId);
+    history.recordEvent({ type: "tool_result", in_reply_to: currentTurnId, payload });
   });
 
   pi.on("agent_settled", async (event, _ctx) => {

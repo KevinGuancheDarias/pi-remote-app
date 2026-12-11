@@ -14,6 +14,10 @@ import {
   MAX_HISTORY_EVENTS,
 } from "../src/history.ts";
 
+/** Minimal valid 1x1 PNG (base64), for image-block seeding tests. */
+const PNG_1PX =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=";
+
 test("records assistant and user messages", () => {
   const h = new HistoryBuffer();
   h.recordMessage({ role: "user", text: "hi", timestamp: 1 });
@@ -284,6 +288,73 @@ test("seedHistory breaks within one message's text blocks via extractText", () =
     .map((e) => (e.payload as { delta: string }).delta);
   assert.deepEqual(deltas, ["para one\n\npara two", "\n\npara three"]);
 });
+
+test("seedHistory carries tool-result image blocks (passive mirroring parity)", () => {
+  // A resumed session's toolResult entries with image blocks (e.g. `read`
+  // on a picture) must produce the same tool_result payload shape the live
+  // tool_execution_end path broadcasts — same extractor, same budget — or
+  // a replay would silently drop mirrored images.
+  const png = { type: "image", data: PNG_1PX, mimeType: "image/png" };
+  const entries = [
+    { type: "message", timestamp: 1, message: { role: "user", content: "look" } },
+    {
+      type: "message",
+      timestamp: 2,
+      message: {
+        role: "toolResult",
+        toolCallId: "call_9",
+        toolName: "read",
+        content: [{ type: "text", text: "Read image file" }, png, { type: "image", data: "", mimeType: "image/png" }],
+        isError: false,
+      },
+    },
+  ];
+  const h = new HistoryBuffer();
+  seedHistory(h, entries, idFactory("t"));
+  const replay = h.replay();
+  if (replay.type !== "session_history") throw new Error("unreachable");
+  const ev = replay.events.find((e) => e.type === "tool_result");
+  assert.ok(ev);
+  assert.deepEqual(ev!.payload, {
+    type: "tool_result",
+    tool_call_id: "call_9",
+    result: "Read image file",
+    images: [{ data: PNG_1PX, mime: "image/png" }],
+  });
+
+  // Error results mirror images too (a failed read can still carry a
+  // partial/processed image block in some providers' shapes).
+  const h2 = new HistoryBuffer();
+  seedHistory(
+    h2,
+    [
+      { type: "message", timestamp: 1, message: { role: "user", content: "look" } },
+      {
+        type: "message",
+        timestamp: 2,
+        message: {
+          role: "toolResult",
+          toolCallId: "call_8",
+          content: [pngBlock()],
+          isError: true,
+        },
+      },
+    ],
+    idFactory("t"),
+  );
+  const replay2 = h2.replay();
+  if (replay2.type !== "session_history") throw new Error("unreachable");
+  const ev2 = replay2.events.find((e) => e.type === "tool_result");
+  assert.ok(ev2);
+  const p = ev2!.payload as { error?: string; images?: Array<{ data: string; mime: string }> };
+  assert.equal(p.error, "tool error");
+  assert.equal(p.images?.length, 1);
+});
+
+/** A valid image content block for the seed tests above. */
+function pngBlock(): { type: "image"; data: string; mimeType: string } {
+  return { type: "image", data: PNG_1PX, mimeType: "image/png" };
+}
 
 test("clear wipes the buffer", () => {
   const h = new HistoryBuffer();
