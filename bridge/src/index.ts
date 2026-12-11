@@ -82,6 +82,18 @@ interface PromptItem {
   expandTemplates: boolean;
 }
 const queue = new MessageQueue<PromptItem>();
+/**
+ * Prompts accepted while a session replacement is in flight
+ * (session_shutdown already tore the outgoing session down, but the fresh
+ * session's session_start has not re-claimed yet): piRef still points at
+ * the outgoing session, whose sendUserMessage silently drops into a dead
+ * queue — the message would vanish without even an error frame. Hold them
+ * here and emit once the new session claims (the flush in session_start).
+ * Realistically at most one prompt (the user's first message after the
+ * `new` action, which races ctx.newSession()), but the list keeps ordering
+ * for the rare burst.
+ */
+const pendingReplacement: PromptItem[] = [];
 const history = new HistoryBuffer();
 /**
  * Subagents viewer (roster + transcripts over pi-subagents' `pi.events`
@@ -111,6 +123,17 @@ let currentTurnId: string | undefined;
  * id rotates or the session is replaced.
  */
 let turnStreamedText = false;
+/**
+ * Turn-origin flag for the send_image gate: true only when the turn's user
+ * input arrived via `pi.sendUserMessage` (input event `source: "extension"`),
+ * i.e. the PiTether remote client (or a bridge-driven command). Terminal
+ * typing (`"interactive"`) and RPC injection (`"rpc"`) mark a local turn,
+ * where send_image refuses — the owner sits at the Pi terminal and inline
+ * images are the better channel there. Set on every `input` event (which
+ * fires before agent processing), reset on session (re)start so a fresh or
+ * reloaded session begins conservative.
+ */
+let remoteTurn = false;
 let started = false;
 
 /**
@@ -206,6 +229,15 @@ let piRef: ExtensionAPI | null = null;
  * originating envelope). Returns true when a run started/joined.
  */
 const emitPrompt = (item: PromptItem, delivery: Delivery): boolean => {
+  // Replacement window (see pendingReplacement): the outgoing session is
+  // gone but the fresh one has not claimed yet — hold the prompt for the
+  // new session's session_start instead of emitting into a dead session.
+  // Holds regardless of the planned delivery: there is no running turn to
+  // steer into; the held prompt starts the new session's first turn.
+  if (ownership.isReplacementPending()) {
+    pendingReplacement.push(item);
+    return false;
+  }
   if (delivery === "steer") {
     try {
       const options = item.expandTemplates
@@ -464,10 +496,13 @@ export default function (pi: ExtensionAPI) {
       "Send an image file to the remote PiTether user (phone/web). The file must already exist on " +
       "disk — create it first (write/bash/codemode). The path and caption are all the conversation " +
       "sees; the image itself is delivered out-of-band to the connected clients. Accepted: jpeg, " +
-      "png, webp, gif up to 10 MB.",
-    promptSnippet: "send_image {path, caption?} — push an existing image file to the remote user.",
+      "png, webp, gif up to 10 MB. Only works on turns initiated from the PiTether remote client; " +
+      "on terminal-initiated turns it refuses (the user is at the Pi terminal — show or describe " +
+      "the image inline instead).",
+    promptSnippet:
+      "send_image {path, caption?} — push an existing image file to the remote PiTether user; remote-initiated turns only.",
     promptGuidelines: [
-      "Use send_image when showing an image serves the user better than describing it (a plot, screenshot, or generated picture they asked to see, or one that clarifies your answer). Pass an existing file path; PiTether validates it (≤10 MB, jpeg/png/webp/gif) and delivers it to the remote clients.",
+      "Use send_image when showing an image serves the user better than describing it (a plot, screenshot, or generated picture they asked to see, or one that clarifies your answer). Pass an existing file path; PiTether validates it (≤10 MB, jpeg/png/webp/gif) and delivers it to the remote clients. It only works on turns initiated from the PiTether remote client — on terminal-initiated turns it refuses; show or describe the image inline instead.",
     ],
     parameters: Type.Object({
       path: Type.String({
@@ -482,6 +517,23 @@ export default function (pi: ExtensionAPI) {
       if (!ownership.isOwner(pi)) {
         return {
           content: [{ type: "text", text: "send_image: not available in this session" }],
+          details: {},
+        };
+      }
+      // Remote-turn gate: the tool stays always-active (no tools-array churn,
+      // cache-safe on providers that re-send the whole tool list), and the
+      // rule is enforced deterministically here from the turn origin tracked
+      // by the `input` handler below. Local turns (terminal/RPC) refuse: the
+      // user is at the Pi terminal, so an inline image or a description is
+      // the right channel.
+      if (!remoteTurn) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: "send_image: only available on PiTether remote turns — the user is at the Pi terminal. Show or describe the image inline instead.",
+            },
+          ],
           details: {},
         };
       }
@@ -538,6 +590,9 @@ export default function (pi: ExtensionAPI) {
     // session never claims ownership and never updates ctxRef /
     // thinkingDefaultExpanded.
     if (!ownership.claim(pi)) return;
+    // New/replaced/reloaded session: start conservative — the first turn's
+    // origin is decided by its own `input` event, never by a stale flag.
+    remoteTurn = false;
     piRef = pi;
     ctxRef = ctx;
     // Subagents wiring sits behind the ownership claim: child AgentSessions
@@ -548,6 +603,18 @@ export default function (pi: ExtensionAPI) {
     // Refresh the thinking-display default on every (re)start: the owner
     // may have toggled hideThinkingBlock in Pi's settings since.
     thinkingDefaultExpanded = pi.getSettings().hideThinkingBlock !== true;
+    // The replacement window is closed (this session claimed): deliver the
+    // prompts held while the outgoing session was being torn down
+    // (see pendingReplacement). The first starts the new session's turn;
+    // any later ones join it as steering, because sendUserMessage requires
+    // deliverAs once a run is in flight.
+    if (pendingReplacement.length > 0) {
+      const held = pendingReplacement.splice(0, pendingReplacement.length);
+      let startedRun = false;
+      for (const item of held) {
+        startedRun = emitPrompt(item, startedRun ? "steer" : "direct");
+      }
+    }
     if (started) return;
     started = true;
 
@@ -642,6 +709,19 @@ export default function (pi: ExtensionAPI) {
       },
     });
     conn.start();
+  });
+
+  // Turn-origin tracking for the send_image gate: the `input` event fires
+  // before agent processing and carries the raw message source. Bridge
+  // traffic always arrives via pi.sendUserMessage (source "extension") and
+  // marks a remote turn; terminal typing ("interactive") and RPC injection
+  // ("rpc") mark local turns. No return value: the default "continue" leaves
+  // the input pipeline untouched. The ownership guard keeps child-session
+  // (pi-subagents) input from flipping the shared flag out from under the
+  // owning session.
+  pi.on("input", async (event) => {
+    if (!ownership.isOwner(pi)) return;
+    remoteTurn = event.source === "extension";
   });
 
   pi.on("session_shutdown", async (event) => {

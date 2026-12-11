@@ -25,7 +25,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   jpeg/png/webp/gif) and budgeted per frame so sealed boxes stay under the
   relay's frame ceiling.
 
+### Changed
+
+- **`send_image` now works only on PiTether-remote-initiated turns.** The
+  tool stays always-active (no `tools`-array churn — true per-turn hiding is
+  cache-unsafe on providers that re-send the tool list, e.g. the local
+  Strata/Qwen setup), and the rule rides in static tool-description text so
+  the system prompt never changes mid-session. Enforcement is deterministic:
+  the bridge tracks the turn origin from the `input` event's `source`
+  (`"extension"` = injected by the bridge = remote; `"interactive"`/`"rpc"`
+  = local) and `execute()` refuses local turns with a text-only result
+  telling the model to show or describe the image inline instead — the user
+  is at the Pi terminal there. New/reloaded sessions start conservative
+  (flag reset at `session_start`).
+
 ### Fixed
+
+- **Prompts sent during a session replacement are no longer silently
+  dropped.** Clicking "New" (or any session replacement) tears the outgoing
+  session down before the fresh one has started; a user message accepted in
+  that window was emitted through the outgoing session's `sendUserMessage`,
+  which drops it into a dead queue — no turn, no error frame, message gone
+  (most visible as the first prompt after "New" vanishing whenever the
+  replacement takes longer than the client's settle time). The bridge now
+  holds prompts while the replacement is in flight (ownership
+  `isReplacementPending`) and delivers them — in order, the first starting
+  the new session's turn — from the fresh session's `session_start`.
 
 - **Tool cards survive relay-restart replays.** The bridge broadcast
   `tool_request` but never recorded it in the in-memory history buffer,

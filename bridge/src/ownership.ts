@@ -49,6 +49,17 @@ export class SessionOwnership {
     this.replacementPending = true;
   }
 
+  /**
+   * True between markReplacement() and the next successful claim(): the
+   * outgoing session is already torn down, but the replacement session's
+   * session_start has not re-claimed yet. Callers that would emit into the
+   * (now dead) outgoing session must hold instead — see the bridge's
+   * pendingReplacement buffer.
+   */
+  isReplacementPending(): boolean {
+    return this.replacementPending;
+  }
+
   /** The owner shut down for real: forget it; any future claim() wins. */
   release(): void {
     this.owner = null;
